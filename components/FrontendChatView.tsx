@@ -1,19 +1,23 @@
 'use client';
 
-import { useMemo, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   ArrowLeft,
   ArrowLeftRight,
   Check,
-  ChevronRight,
   Copy,
+  Eye,
   Lock,
   LogOut,
-  Plus,
+  MessageSquare,
+  Mic,
+  Play,
   RefreshCw,
   RotateCcw,
   Send,
+  Settings,
   ShieldCheck,
+  Square,
   Trash2,
   UserPlus,
 } from 'lucide-react';
@@ -43,6 +47,9 @@ export interface ChatRoom {
   name: string;
   description: string;
   createdAt: number;
+  isPublic?: boolean;
+  visibleToAll?: boolean;
+  visibleMemberIds?: string[];
 }
 
 export interface ChatMessage {
@@ -100,6 +107,8 @@ export interface PasscodePreset {
 
 type ClientScreenMode = 'chat' | 'admin' | 'connect';
 
+const VOICE_MSG_PREFIX = '__HEARTH_VOICE__:';
+
 interface FrontendChatViewProps {
   server: ServerState;
   members: FamilyMember[];
@@ -121,7 +130,18 @@ interface FrontendChatViewProps {
     displayName: string;
     password: string;
   }) => { ok: true } | { ok: false; error: string };
-  onCreateRoom: (name: string, description: string) => void;
+  onCreateRoom: (
+    name: string,
+    description: string,
+    visibleToAll: boolean,
+    visibleMemberIds: string[]
+  ) => void;
+  onUpdateRoomVisibility: (
+    roomId: string,
+    visibleToAll: boolean,
+    visibleMemberIds: string[]
+  ) => void;
+  onDeleteRoom: (roomId: string) => void;
   onSendMessage: (roomId: string, text: string, passphrase: string) => void;
   onAuthorizePhone: (phone: string, note: string) => { ok: true; entry: AuthorizedPhoneEntry } | { ok: false; error: string };
   onResyncPhone: (phone: string) => void;
@@ -183,6 +203,16 @@ function formatFamilyLabel(
   return !isDomainOrUuidLabel(rawName, url) ? rawName : '我的家庭';
 }
 
+function parseVoicePayload(plaintext: string): { seconds: number; dataBase64: string } | null {
+  if (!plaintext.startsWith(VOICE_MSG_PREFIX)) return null;
+  const rest = plaintext.slice(VOICE_MSG_PREFIX.length);
+  const sepIdx = rest.indexOf(':');
+  const secStr = sepIdx >= 0 ? rest.slice(0, sepIdx) : rest;
+  const dataBase64 = sepIdx >= 0 ? rest.slice(sepIdx + 1) : '';
+  const seconds = Math.max(1, Number.parseInt(secStr, 10) || 1);
+  return { seconds, dataBase64 };
+}
+
 export default function FrontendChatView({
   server,
   members,
@@ -199,6 +229,8 @@ export default function FrontendChatView({
   onLogoutCurrentAccount,
   onConnectWithPasscode,
   onCreateRoom,
+  onUpdateRoomVisibility,
+  onDeleteRoom,
   onSendMessage,
   onAuthorizePhone,
   onResyncPhone,
@@ -220,8 +252,26 @@ export default function FrontendChatView({
   const isAdmin = Boolean(currentUser?.isAdmin);
 
   const [mode, setMode] = useState<ClientScreenMode>(currentUser ? 'chat' : 'connect');
-  const [selectedRoomId, setSelectedRoomId] = useState<string>(rooms[0]?.id ?? '');
+  const [selectedRoomId, setSelectedRoomId] = useState<string>(
+    rooms.find((r) => r.isPublic)?.id ?? rooms[0]?.id ?? 'public-square'
+  );
   const [draft, setDraft] = useState('');
+
+  // Voice recording & playback state
+  const [isRecording, setIsRecording] = useState(false);
+  const [cancelVoicePending, setCancelVoicePending] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [voiceHint, setVoiceHint] = useState<string | null>(null);
+  const [playingMessageId, setPlayingMessageId] = useState<string | null>(null);
+
+  const recordStartTimeRef = useRef<number>(0);
+  const recordStartYRef = useRef<number>(0);
+  const cancelVoiceRef = useRef<boolean>(false);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const audioElementRef = useRef<HTMLAudioElement | null>(null);
+  const playTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Connect screen form state
   const [phoneInput, setPhoneInput] = useState('');
@@ -233,6 +283,13 @@ export default function FrontendChatView({
   // Admin console form state
   const [authPhoneInput, setAuthPhoneInput] = useState('');
   const [authNoteInput, setAuthNoteInput] = useState('');
+  const [newRoomName, setNewRoomName] = useState('');
+  const [newRoomDesc, setNewRoomDesc] = useState('');
+  const [newRoomVisibleToAll, setNewRoomVisibleToAll] = useState(true);
+  const [newRoomSelectedMemberIds, setNewRoomSelectedMemberIds] = useState<string[]>([]);
+  const [editingRoomVisibility, setEditingRoomVisibility] = useState<ChatRoom | null>(null);
+  const [editVisibleToAll, setEditVisibleToAll] = useState(true);
+  const [editSelectedMemberIds, setEditSelectedMemberIds] = useState<string[]>([]);
   const [adminError, setAdminError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -240,17 +297,40 @@ export default function FrontendChatView({
   const [reloginTarget, setReloginTarget] = useState<SavedFrontendAccount | null>(null);
   const [reloginPassword, setReloginPassword] = useState('');
   const [reloginError, setReloginError] = useState<string | null>(null);
-  const [showCreateRoomModal, setShowCreateRoomModal] = useState(false);
-  const [newRoomName, setNewRoomName] = useState('');
-  const [newRoomDesc, setNewRoomDesc] = useState('');
   const [showFamilySwitcherModal, setShowFamilySwitcherModal] = useState(false);
+  const [showGearMenu, setShowGearMenu] = useState(false);
   const [resetPinTarget, setResetPinTarget] = useState<FamilyMember | null>(null);
   const [resetPinValue, setResetPinValue] = useState('');
+
+  useEffect(() => {
+    if (!isRecording) return;
+    const id = setInterval(() => {
+      setRecordingSeconds((s) => s + 1);
+    }, 1000);
+    return () => clearInterval(id);
+  }, [isRecording]);
+
+  useEffect(() => {
+    return () => {
+      if (playTimerRef.current) clearTimeout(playTimerRef.current);
+      if (audioElementRef.current) {
+        audioElementRef.current.pause();
+        audioElementRef.current = null;
+      }
+      if (mediaStreamRef.current) {
+        mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+      }
+    };
+  }, []);
 
   const effectiveMode: ClientScreenMode =
     !currentUser ? 'connect' : mode === 'admin' && !isAdmin ? 'chat' : mode;
 
-  const activeRoom = rooms.find((r) => r.id === selectedRoomId) ?? rooms[0] ?? null;
+  const activeRoom =
+    rooms.find((r) => r.id === selectedRoomId) ??
+    rooms.find((r) => r.isPublic) ??
+    rooms[0] ??
+    null;
 
   const roomMessages = useMemo(
     () =>
@@ -267,6 +347,11 @@ export default function FrontendChatView({
     .map((m) => m.displayName)
     .join('、');
 
+  const nonAdminMembers = useMemo(
+    () => members.filter((m) => !m.isAdmin),
+    [members]
+  );
+
   const triggerCopy = (key: string, text: string) => {
     onCopyToClipboard(text);
     if (typeof navigator !== 'undefined' && navigator.clipboard) {
@@ -274,6 +359,143 @@ export default function FrontendChatView({
     }
     setCopiedKey(key);
     setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1800);
+  };
+
+  const showTempVoiceHint = (msg: string) => {
+    setVoiceHint(msg);
+    setTimeout(() => setVoiceHint((prev) => (prev === msg ? null : prev)), 2200);
+  };
+
+  const stopPlayback = () => {
+    if (playTimerRef.current) {
+      clearTimeout(playTimerRef.current);
+      playTimerRef.current = null;
+    }
+    if (audioElementRef.current) {
+      audioElementRef.current.pause();
+      audioElementRef.current = null;
+    }
+    setPlayingMessageId(null);
+  };
+
+  const toggleVoicePlayback = (msgId: string, seconds: number, dataBase64: string) => {
+    if (playingMessageId === msgId) {
+      stopPlayback();
+      return;
+    }
+    stopPlayback();
+    setPlayingMessageId(msgId);
+    if (dataBase64 && typeof Audio !== 'undefined') {
+      try {
+        const audio = new Audio(`data:audio/webm;base64,${dataBase64}`);
+        audioElementRef.current = audio;
+        audio.onended = () => {
+          setPlayingMessageId(null);
+          audioElementRef.current = null;
+        };
+        audio.onerror = () => {
+          setPlayingMessageId(null);
+          audioElementRef.current = null;
+        };
+        audio.play().catch(() => {
+          playTimerRef.current = setTimeout(() => setPlayingMessageId(null), seconds * 1000);
+        });
+        return;
+      } catch {
+        // Fallback to simulated timer
+      }
+    }
+    playTimerRef.current = setTimeout(() => {
+      setPlayingMessageId(null);
+    }, seconds * 1000);
+  };
+
+  const handleVoicePointerDown = async (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (!activeRoom || draft.trim()) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    recordStartTimeRef.current = Date.now();
+    recordStartYRef.current = e.clientY;
+    cancelVoiceRef.current = false;
+    setCancelVoicePending(false);
+    setRecordingSeconds(1);
+    setIsRecording(true);
+    audioChunksRef.current = [];
+
+    if (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia && typeof MediaRecorder !== 'undefined') {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        mediaStreamRef.current = stream;
+        const recorder = new MediaRecorder(stream);
+        mediaRecorderRef.current = recorder;
+        recorder.ondataavailable = (evt) => {
+          if (evt.data.size > 0) {
+            audioChunksRef.current.push(evt.data);
+          }
+        };
+        recorder.start();
+      } catch {
+        mediaRecorderRef.current = null;
+      }
+    }
+  };
+
+  const handleVoicePointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (!isRecording) return;
+    const cancelled = e.clientY - recordStartYRef.current < -45;
+    cancelVoiceRef.current = cancelled;
+    setCancelVoicePending(cancelled);
+  };
+
+  const finishVoiceRecording = () => {
+    if (!isRecording) return;
+    const elapsedMs = Date.now() - recordStartTimeRef.current;
+    const shouldCancel = cancelVoiceRef.current;
+    const targetRoomId = activeRoom?.id;
+
+    setIsRecording(false);
+    setRecordingSeconds(0);
+    setCancelVoicePending(false);
+
+    const recorder = mediaRecorderRef.current;
+    const stream = mediaStreamRef.current;
+    mediaRecorderRef.current = null;
+    mediaStreamRef.current = null;
+
+    if (recorder && recorder.state !== 'inactive') {
+      recorder.onstop = () => {
+        stream?.getTracks().forEach((t) => t.stop());
+        if (shouldCancel || !targetRoomId || elapsedMs < 450) {
+          if (!shouldCancel && elapsedMs < 450) {
+            showTempVoiceHint('长按按钮开始录音，松开发送');
+          }
+          return;
+        }
+        const seconds = Math.max(1, Math.round(elapsedMs / 1000));
+        const blob = new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
+        if (blob.size > 0) {
+          const reader = new FileReader();
+          reader.onloadend = () => {
+            const result = typeof reader.result === 'string' ? reader.result : '';
+            const b64 = result.includes(',') ? result.split(',')[1] : '';
+            onSendMessage(targetRoomId, `${VOICE_MSG_PREFIX}${seconds}:${b64}`, activePassphrase);
+          };
+          reader.readAsDataURL(blob);
+        } else {
+          onSendMessage(targetRoomId, `${VOICE_MSG_PREFIX}${seconds}:`, activePassphrase);
+        }
+      };
+      recorder.stop();
+      return;
+    }
+
+    stream?.getTracks().forEach((t) => t.stop());
+    if (shouldCancel || !targetRoomId) return;
+    if (elapsedMs < 450) {
+      showTempVoiceHint('长按按钮开始录音，松开发送');
+      return;
+    }
+    const seconds = Math.max(1, Math.round(elapsedMs / 1000));
+    onSendMessage(targetRoomId, `${VOICE_MSG_PREFIX}${seconds}:`, activePassphrase);
   };
 
   const handlePasscodeSubmit = (e: React.FormEvent) => {
@@ -321,6 +543,22 @@ export default function FrontendChatView({
     }
     setAuthPhoneInput('');
     setAuthNoteInput('');
+  };
+
+  const handleCreateChannelSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = newRoomName.trim();
+    if (!cleanName) return;
+    onCreateRoom(
+      cleanName,
+      newRoomDesc.trim(),
+      newRoomVisibleToAll,
+      newRoomVisibleToAll ? [] : newRoomSelectedMemberIds
+    );
+    setNewRoomName('');
+    setNewRoomDesc('');
+    setNewRoomVisibleToAll(true);
+    setNewRoomSelectedMemberIds([]);
   };
 
   if (effectiveMode === 'connect') {
@@ -595,7 +833,7 @@ export default function FrontendChatView({
               <div className="min-w-0">
                 <div className="text-sm font-bold text-[#111827]">家庭授权管理</div>
                 <div className="text-[11px] text-[#5D6660] truncate">
-                  生成成员专属 32 位口令码并同步管理端
+                  生成成员专属 32 位口令码与频道可见成员授权
                 </div>
               </div>
             </div>
@@ -777,6 +1015,184 @@ export default function FrontendChatView({
             )}
           </div>
 
+          {/* Channel Creation & Member Visibility Authorization Sheet */}
+          <div className="bg-white rounded-[20px] border border-[#E1E5E0] p-5 space-y-4">
+            <div>
+              <h2 className="text-base font-bold text-[#111827]">家庭频道与成员可见授权</h2>
+              <p className="text-xs text-[#5D6660] mt-0.5">
+                在此创建家庭频道并指定可见成员；“家庭公屏”默认全体家庭成员可见。
+              </p>
+            </div>
+
+            <form onSubmit={handleCreateChannelSubmit} className="space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-[#5D6660] mb-1">新频道名称</label>
+                  <input
+                    type="text"
+                    value={newRoomName}
+                    onChange={(e) => setNewRoomName(e.target.value)}
+                    placeholder="例如：周末出行、长辈关怀"
+                    className="w-full h-11 px-3.5 rounded-[14px] border border-[#E1E5E0] bg-[#FAFBF9] text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#5D6660] mb-1">频道说明（可选）</label>
+                  <input
+                    type="text"
+                    value={newRoomDesc}
+                    onChange={(e) => setNewRoomDesc(e.target.value)}
+                    placeholder="用途说明（可选）"
+                    className="w-full h-11 px-3.5 rounded-[14px] border border-[#E1E5E0] bg-[#FAFBF9] text-sm"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <div className="text-xs font-semibold text-[#111827]">成员可见权限</div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setNewRoomVisibleToAll(true)}
+                    className={`h-10 rounded-xl text-xs font-semibold transition-colors ${
+                      newRoomVisibleToAll
+                        ? 'bg-[#1D4ED8] text-white'
+                        : 'bg-[#EEF1EE] text-[#111827]'
+                    }`}
+                  >
+                    全部成员可见
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewRoomVisibleToAll(false)}
+                    className={`h-10 rounded-xl text-xs font-semibold transition-colors ${
+                      !newRoomVisibleToAll
+                        ? 'bg-[#1D4ED8] text-white'
+                        : 'bg-[#EEF1EE] text-[#111827]'
+                    }`}
+                  >
+                    仅指定成员可见
+                  </button>
+                </div>
+
+                {!newRoomVisibleToAll && (
+                  <div className="rounded-[14px] border border-[#E1E5E0] bg-[#FAFBF9] p-3 space-y-2">
+                    <div className="text-xs text-[#5D6660]">
+                      勾选可进入该频道的成员（管理员默认全部可见）：
+                    </div>
+                    {nonAdminMembers.length === 0 ? (
+                      <div className="text-xs text-[#5D6660]">
+                        暂无已注册普通成员，创建后仅管理员可见，后续可随时点右侧权限图标授权。
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {nonAdminMembers.map((member) => {
+                          const checked = newRoomSelectedMemberIds.includes(member.id);
+                          return (
+                            <label
+                              key={member.id}
+                              className="flex items-center gap-2.5 py-1 cursor-pointer text-sm text-[#111827]"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) =>
+                                  setNewRoomSelectedMemberIds((prev) =>
+                                    e.target.checked
+                                      ? [...prev, member.id]
+                                      : prev.filter((id) => id !== member.id)
+                                  )
+                                }
+                                className="w-4 h-4 rounded accent-[#1D4ED8]"
+                              />
+                              <span className="font-medium">{member.displayName}</span>
+                              {member.phone && (
+                                <span className="text-xs text-[#5D6660] font-mono">{member.phone}</span>
+                              )}
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="submit"
+                disabled={!newRoomName.trim()}
+                className="w-full h-[50px] rounded-[14px] bg-[#1D4ED8] disabled:opacity-40 hover:bg-[#1E40AF] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+              >
+                <MessageSquare className="w-4 h-4" />
+                创建频道并保存可见权限
+              </button>
+            </form>
+
+            {rooms.length > 0 && (
+              <div className="border-t border-[#E1E5E0] pt-4 space-y-2">
+                <div className="text-sm font-semibold text-[#111827]">
+                  已配置频道（{rooms.length}）
+                </div>
+                <div className="divide-y divide-[#E1E5E0]">
+                  {rooms.map((room) => {
+                    const visibilityDesc = room.isPublic
+                      ? '默认公屏 · 全体家庭成员可见'
+                      : room.visibleToAll !== false
+                        ? '全部家庭成员可见'
+                        : !room.visibleMemberIds || room.visibleMemberIds.length === 0
+                          ? '仅管理员可见'
+                          : `仅以下成员可见：${room.visibleMemberIds
+                              .map((id) => members.find((m) => m.id === id)?.displayName ?? id)
+                              .join('、')}`;
+                    return (
+                      <div key={room.id} className="py-3 flex items-center justify-between gap-3">
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="text-sm font-semibold text-[#111827]">{room.name}</div>
+                          {room.description && (
+                            <div className="text-xs text-[#5D6660] truncate">{room.description}</div>
+                          )}
+                          <div
+                            className={`text-[11px] font-medium ${
+                              room.isPublic || room.visibleToAll !== false
+                                ? 'text-[#15803D]'
+                                : 'text-[#1D4ED8]'
+                            }`}
+                          >
+                            {visibilityDesc}
+                          </div>
+                        </div>
+                        {!room.isPublic && (
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingRoomVisibility(room);
+                                setEditVisibleToAll(room.visibleToAll !== false);
+                                setEditSelectedMemberIds(room.visibleMemberIds ?? []);
+                              }}
+                              className="p-2 text-[#1D4ED8] hover:bg-[#E8EFFD] rounded-lg"
+                              title="编辑可见成员"
+                            >
+                              <Eye className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onDeleteRoom(room.id)}
+                              className="p-2 text-[#B91C1C] hover:bg-[#FEE2E2] rounded-lg"
+                              title="删除频道"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+
           {/* Registered Members Sheet */}
           {members.length > 0 && (
             <div className="bg-white rounded-[20px] border border-[#E1E5E0] p-5 space-y-2">
@@ -830,6 +1246,91 @@ export default function FrontendChatView({
           )}
         </div>
 
+        {/* Edit Room Visibility Modal */}
+        {editingRoomVisibility && (
+          <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
+            <div className="w-full max-w-sm bg-white rounded-[20px] border border-[#E1E5E0] p-5 space-y-4">
+              <h3 className="text-base font-bold text-[#111827]">
+                设置「{editingRoomVisibility.name}」可见成员
+              </h3>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditVisibleToAll(true)}
+                  className={`h-9 rounded-xl text-xs font-semibold ${
+                    editVisibleToAll ? 'bg-[#1D4ED8] text-white' : 'bg-[#EEF1EE] text-[#111827]'
+                  }`}
+                >
+                  全部成员可见
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditVisibleToAll(false)}
+                  className={`h-9 rounded-xl text-xs font-semibold ${
+                    !editVisibleToAll ? 'bg-[#1D4ED8] text-white' : 'bg-[#EEF1EE] text-[#111827]'
+                  }`}
+                >
+                  指定成员可见
+                </button>
+              </div>
+              {!editVisibleToAll && (
+                <div className="space-y-2 max-h-48 overflow-y-auto">
+                  {nonAdminMembers.length === 0 ? (
+                    <div className="text-xs text-[#5D6660]">暂无普通成员，保存后仅管理员可见。</div>
+                  ) : (
+                    nonAdminMembers.map((member) => {
+                      const checked = editSelectedMemberIds.includes(member.id);
+                      return (
+                        <label
+                          key={member.id}
+                          className="flex items-center gap-2.5 py-1 cursor-pointer text-sm text-[#111827]"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) =>
+                              setEditSelectedMemberIds((prev) =>
+                                e.target.checked
+                                  ? [...prev, member.id]
+                                  : prev.filter((id) => id !== member.id)
+                              )
+                            }
+                            className="w-4 h-4 rounded accent-[#1D4ED8]"
+                          />
+                          <span>{member.displayName}</span>
+                        </label>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingRoomVisibility(null)}
+                  className="px-4 py-2 text-xs font-semibold text-[#5D6660]"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onUpdateRoomVisibility(
+                      editingRoomVisibility.id,
+                      editVisibleToAll,
+                      editVisibleToAll ? [] : editSelectedMemberIds
+                    );
+                    setEditingRoomVisibility(null);
+                  }}
+                  className="px-4 py-2 rounded-xl bg-[#1D4ED8] text-white text-xs font-semibold"
+                >
+                  保存权限
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Reset Pin Modal */}
         {resetPinTarget && (
           <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
@@ -871,125 +1372,145 @@ export default function FrontendChatView({
     );
   }
 
-  // Chat + Channels Unified Split Sanctuary
+  // Unified Public Square Chat Screen: Channels + Top-Right Gear Menu in ONE Banner
+  const currentFamilyHeaderLabel =
+    savedAccounts.length > 1
+      ? `家庭 ${activeAccount ? orderedAccountNumber(activeAccount.accountKey, savedAccounts) : 1}（${savedAccounts.length}）`
+      : formatFamilyLabel(
+          activeAccount,
+          savedAccounts,
+          server.familyName,
+          server.tunnelPublicUrl ?? ''
+        );
+
   return (
     <div className="bg-[#F5F6F4] min-h-[calc(100vh-3.5rem)] p-3 sm:p-5">
-      <div className="max-w-[1320px] mx-auto bg-white rounded-[20px] border border-[#E1E5E0] overflow-hidden grid grid-cols-1 lg:grid-cols-[340px_1fr] h-[calc(100vh-6rem)] min-h-[600px]">
-        {/* Left Channels Pane */}
-        <div className="border-b lg:border-b-0 lg:border-r border-[#E1E5E0] flex flex-col bg-[#F5F6F4]/55">
-          {/* Top Bar */}
-          <div className="bg-white border-b border-[#E1E5E0] px-4 py-3 flex items-center justify-between gap-2">
-            <button
-              type="button"
-              onClick={() => setShowFamilySwitcherModal(true)}
-              className="min-w-0 text-left group"
-            >
-              <div className="flex items-center gap-1.5">
-                <span className="text-sm font-bold text-[#111827] truncate group-hover:text-[#1D4ED8]">
-                  {savedAccounts.length > 1
-                    ? `家庭 ${activeAccount ? orderedAccountNumber(activeAccount.accountKey, savedAccounts) : 1}（${savedAccounts.length}）`
-                    : formatFamilyLabel(
-                        activeAccount,
-                        savedAccounts,
-                        server.familyName,
-                        server.tunnelPublicUrl ?? ''
-                      )}
-                </span>
-                <ArrowLeftRight className="w-3.5 h-3.5 text-[#5D6660] shrink-0" />
-              </div>
-              <div className="text-[11px] text-[#5D6660] truncate">
-                {currentUser?.displayName} · {isAdmin ? '管理员' : '成员'} · 已连接
-              </div>
-            </button>
-
-            <div className="flex items-center gap-1 shrink-0">
-              {isAdmin && (
-                <button
-                  type="button"
-                  onClick={() => setMode('admin')}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-[#E8EFFD] text-[#1E3A8A] text-xs font-semibold hover:bg-[#DBEAFE] transition-colors"
-                >
-                  <ShieldCheck className="w-3.5 h-3.5" />
-                  授权
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={onLogoutCurrentAccount}
-                className="p-2 rounded-xl text-[#5D6660] hover:bg-[#EEF1EE]"
-                title="退出当前登录"
-              >
-                <LogOut className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
-
-          <div className="px-4 py-2.5 flex items-center justify-between text-xs text-[#5D6660]">
-            <span className="truncate">
-              {onlineNames ? `当前在线：${onlineNames}` : '暂无其他成员在线'}
-            </span>
-            <button
-              type="button"
-              onClick={() => setShowCreateRoomModal(true)}
-              className="w-7 h-7 rounded-lg bg-[#1D4ED8] text-white flex items-center justify-center shrink-0 hover:bg-[#1E40AF]"
-              title="新建加密频道"
-            >
-              <Plus className="w-4 h-4" />
-            </button>
-          </div>
-
-          <div className="flex-1 overflow-y-auto px-3 pb-3 space-y-2.5">
-            {rooms.length === 0 ? (
-              <div className="rounded-[18px] border border-[#E1E5E0] bg-white p-4 text-xs text-[#5D6660]">
-                还没有聊天频道，点击右上角 + 创建一个加密频道。
-              </div>
-            ) : (
-              rooms.map((room) => {
+      {showGearMenu && (
+        <div
+          className="fixed inset-0 z-40"
+          onClick={() => setShowGearMenu(false)}
+          aria-hidden="true"
+        />
+      )}
+      <div className="max-w-3xl mx-auto bg-white rounded-[20px] border border-[#E1E5E0] overflow-hidden flex flex-col h-[calc(100vh-6rem)] min-h-[600px]">
+        {/* Single Top Banner: Horizontal Channel Strip + Top-Right Gear Menu */}
+        <div className="bg-white border-b border-[#E1E5E0] px-3.5 py-2 flex items-center justify-between gap-2 shrink-0 relative z-50">
+          <div className="flex-1 min-w-0 flex items-center gap-2 overflow-x-auto">
+            {(rooms.length > 0
+              ? rooms
+              : [{ id: 'public-square', name: '家庭公屏', description: '全体家庭成员公屏聊天', createdAt: 1, isPublic: true }]
+            ).map((room) => {
               const selected = room.id === activeRoom?.id;
               return (
                 <button
                   key={room.id}
                   type="button"
                   onClick={() => setSelectedRoomId(room.id)}
-                  className={`w-full text-left rounded-[18px] border p-3.5 flex items-center gap-3 transition-colors ${
+                  className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0 transition-colors ${
                     selected
-                      ? 'bg-[#E8EFFD]/65 border-[#1D4ED8]/40'
-                      : 'bg-white border-[#E1E5E0] hover:border-[#C7D2FE]'
+                      ? 'bg-[#1D4ED8] text-white'
+                      : 'bg-[#EEF1EE] text-[#111827] hover:bg-[#E2E8F0]'
                   }`}
                 >
-                  <div
-                    className={`w-11 h-11 rounded-[14px] flex items-center justify-center font-bold text-base shrink-0 ${
-                      selected ? 'bg-[#1D4ED8] text-white' : 'bg-[#E8EFFD] text-[#1D4ED8]'
-                    }`}
-                  >
-                    {room.name.slice(0, 1)}
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="text-sm font-semibold text-[#111827] truncate">{room.name}</div>
-                    <div className="text-xs text-[#5D6660] truncate">
-                      {room.description || '端到端加密家庭频道'}
-                    </div>
-                  </div>
-                  <ChevronRight className="w-4 h-4 text-[#5D6660]/60 shrink-0" />
+                  {room.name}
                 </button>
               );
-            })
+            })}
+          </div>
+
+          <div className="relative shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowGearMenu((prev) => !prev)}
+              className={`p-2 rounded-xl transition-colors ${
+                showGearMenu ? 'bg-[#E8EFFD] text-[#1D4ED8]' : 'text-[#111827] hover:bg-[#EEF1EE]'
+              }`}
+              title="设置与功能菜单"
+            >
+              <Settings className="w-4 h-4" />
+            </button>
+
+            {showGearMenu && (
+              <div className="absolute right-0 top-full mt-2 w-56 bg-white rounded-2xl border border-[#E1E5E0] shadow-lg py-1.5 z-50">
+                <div className="px-3.5 py-2 border-b border-[#E1E5E0]">
+                  <div className="text-xs font-bold text-[#111827] truncate">
+                    {currentFamilyHeaderLabel}
+                  </div>
+                  <div className="text-[11px] text-[#5D6660] truncate">
+                    {currentUser?.displayName} · {isAdmin ? '管理员' : '成员'} · 已连接
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowGearMenu(false);
+                    setShowFamilySwitcherModal(true);
+                  }}
+                  className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-[#111827] hover:bg-[#F5F6F4] flex items-center gap-2.5"
+                >
+                  <ArrowLeftRight className="w-4 h-4 text-[#1D4ED8]" />
+                  切换家庭与账号
+                </button>
+
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowGearMenu(false);
+                      setMode('admin');
+                    }}
+                    className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-[#111827] hover:bg-[#F5F6F4] flex items-center gap-2.5"
+                  >
+                    <ShieldCheck className="w-4 h-4 text-[#1D4ED8]" />
+                    家庭授权管理
+                  </button>
+                )}
+
+                <div className="border-t border-[#E1E5E0] my-1" />
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowGearMenu(false);
+                    onLogoutCurrentAccount();
+                  }}
+                  className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-[#B91C1C] hover:bg-[#FEE2E2]/50 flex items-center gap-2.5"
+                >
+                  <LogOut className="w-4 h-4" />
+                  退出当前登录
+                </button>
+              </div>
             )}
           </div>
         </div>
 
-        {/* Right Active Conversation Pane */}
-        <div className="flex flex-col bg-[#F5F6F4] min-h-0">
-          <div className="bg-white border-b border-[#E1E5E0] px-5 h-14 flex items-center justify-between shrink-0">
-            <div>
-              <div className="text-sm font-bold text-[#111827]">{activeRoom?.name ?? '家庭频道'}</div>
-              <div className="text-[11px] text-[#5D6660]">端到端加密 · 实时在线</div>
-            </div>
-          </div>
+        {/* Slim Online Status Strip */}
+        <div className="bg-[#F5F6F4] border-b border-[#E1E5E0] px-4 py-1.5 flex items-center justify-between text-xs text-[#5D6660] shrink-0">
+          <span className="truncate">
+            {onlineNames ? `当前在线：${onlineNames}` : '暂无其他成员在线'}
+          </span>
+          <span className="text-[11px] shrink-0">端到端加密</span>
+        </div>
 
-          <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-4">
-            {roomMessages.map((msg) => {
+        {/* Large Central Public Chat Stream */}
+        <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-4 bg-[#F5F6F4]">
+          {roomMessages.length === 0 ? (
+            <div className="h-full flex items-center justify-center">
+              <div className="bg-white rounded-[20px] border border-[#E1E5E0] p-5 max-w-sm text-center space-y-1.5">
+                <div className="text-sm font-bold text-[#111827]">
+                  {activeRoom?.name ?? '家庭公屏'}
+                </div>
+                <div className="text-xs text-[#5D6660]">
+                  在下方输入文字或按住右侧“长按录音”按钮，与家人开始加密对话。
+                </div>
+              </div>
+            </div>
+          ) : (
+            roomMessages.map((msg) => {
               const isMine = msg.senderId === currentUser?.id;
+              const voice = parseVoicePayload(msg.plaintext);
+              const isPlaying = playingMessageId === msg.id;
               return (
                 <div
                   key={msg.id}
@@ -1005,97 +1526,99 @@ export default function FrontendChatView({
                       {msg.senderName}
                       {msg.senderRole === '管理员' ? ' · 管理员' : ''} · {formatTime(msg.createdAt, hydrated)}
                     </span>
-                    <div
-                      className={`px-4 py-2.5 text-sm leading-relaxed ${
-                        isMine
-                          ? 'bg-[#1D4ED8] text-white rounded-[18px] rounded-br-[4px]'
-                          : 'bg-white text-[#111827] border border-[#E1E5E0] rounded-[18px] rounded-bl-[4px]'
-                      }`}
-                    >
-                      {msg.plaintext}
-                    </div>
+                    {voice ? (
+                      <button
+                        type="button"
+                        onClick={() => toggleVoicePlayback(msg.id, voice.seconds, voice.dataBase64)}
+                        className={`px-4 py-2.5 text-sm leading-relaxed inline-flex items-center gap-2 transition-colors ${
+                          isMine
+                            ? 'bg-[#1D4ED8] text-white rounded-[18px] rounded-br-[4px]'
+                            : 'bg-white text-[#111827] border border-[#E1E5E0] rounded-[18px] rounded-bl-[4px]'
+                        }`}
+                      >
+                        {isPlaying ? (
+                          <Square className="w-4 h-4 shrink-0" />
+                        ) : (
+                          <Play className="w-4 h-4 shrink-0" />
+                        )}
+                        <span className="font-medium">
+                          {isPlaying ? `正在播放 ${voice.seconds}″` : `语音消息 ${voice.seconds}″`}
+                        </span>
+                      </button>
+                    ) : (
+                      <div
+                        className={`px-4 py-2.5 text-sm leading-relaxed ${
+                          isMine
+                            ? 'bg-[#1D4ED8] text-white rounded-[18px] rounded-br-[4px]'
+                            : 'bg-white text-[#111827] border border-[#E1E5E0] rounded-[18px] rounded-bl-[4px]'
+                        }`}
+                      >
+                        {msg.plaintext}
+                      </div>
+                    )}
                   </div>
                 </div>
               );
-            })}
-          </div>
+            })
+          )}
+        </div>
 
-          {/* Edge-to-Edge Composer */}
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (!activeRoom || !draft.trim()) return;
-              onSendMessage(activeRoom.id, draft.trim(), activePassphrase);
-              setDraft('');
-            }}
-            className="bg-white border-t border-[#E1E5E0] px-4 py-2.5 flex items-center gap-2.5 shrink-0"
-          >
-            <input
-              type="text"
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-              placeholder="输入家庭加密消息..."
-              className="flex-1 h-11 px-4 rounded-full border border-[#E1E5E0] bg-[#F5F6F4] text-sm text-[#111827] focus:outline-none focus:border-[#1D4ED8]"
-            />
+        {voiceHint && (
+          <div className="bg-[#111827] text-white text-xs text-center py-1.5 px-3 shrink-0">
+            {voiceHint}
+          </div>
+        )}
+
+        {/* Bottom Composer: Shorter Text Input + Wider Right Button ("长按录音" / "发送") */}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!activeRoom || !draft.trim()) return;
+            onSendMessage(activeRoom.id, draft.trim(), activePassphrase);
+            setDraft('');
+          }}
+          className="bg-white border-t border-[#E1E5E0] px-3.5 py-2.5 flex items-center gap-2.5 shrink-0"
+        >
+          <input
+            type="text"
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            placeholder="输入消息..."
+            className="flex-1 min-w-0 h-11 px-4 rounded-full border border-[#E1E5E0] bg-[#F5F6F4] text-sm text-[#111827] focus:outline-none focus:border-[#1D4ED8]"
+          />
+          {draft.trim() ? (
             <button
               type="submit"
-              disabled={!draft.trim()}
-              className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors shrink-0 ${
-                draft.trim()
-                  ? 'bg-[#1D4ED8] text-white hover:bg-[#1E40AF]'
-                  : 'bg-[#EEF1EE] text-[#5D6660]'
-              }`}
+              className="min-w-[124px] h-11 px-4 rounded-full bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors shrink-0"
             >
               <Send className="w-4 h-4" />
+              发送
             </button>
-          </form>
-        </div>
+          ) : (
+            <button
+              type="button"
+              onPointerDown={handleVoicePointerDown}
+              onPointerMove={handleVoicePointerMove}
+              onPointerUp={finishVoiceRecording}
+              onPointerCancel={finishVoiceRecording}
+              className={`min-w-[132px] h-11 px-4 rounded-full text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 transition-colors shrink-0 select-none touch-none ${
+                isRecording && cancelVoicePending
+                  ? 'bg-[#B45309]'
+                  : isRecording
+                    ? 'bg-[#DC2626]'
+                    : 'bg-[#1D4ED8] hover:bg-[#1E40AF]'
+              }`}
+            >
+              <Mic className="w-4 h-4" />
+              {isRecording && cancelVoicePending
+                ? '松开取消'
+                : isRecording
+                  ? `松开发送 ${recordingSeconds}″`
+                  : '长按录音'}
+            </button>
+          )}
+        </form>
       </div>
-
-      {/* Create Room Modal */}
-      {showCreateRoomModal && (
-        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
-          <div className="w-full max-w-sm bg-white rounded-[20px] border border-[#E1E5E0] p-5 space-y-4">
-            <h3 className="text-base font-bold text-[#111827]">新建家庭私密频道</h3>
-            <input
-              type="text"
-              value={newRoomName}
-              onChange={(e) => setNewRoomName(e.target.value)}
-              placeholder="频道名称（如：家庭相册通知）"
-              className="w-full h-11 px-3.5 rounded-[14px] border border-[#E1E5E0] bg-[#FAFBF9] text-sm"
-            />
-            <input
-              type="text"
-              value={newRoomDesc}
-              onChange={(e) => setNewRoomDesc(e.target.value)}
-              placeholder="用途说明（可选）"
-              className="w-full h-11 px-3.5 rounded-[14px] border border-[#E1E5E0] bg-[#FAFBF9] text-sm"
-            />
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setShowCreateRoomModal(false)}
-                className="px-4 py-2 text-xs font-semibold text-[#5D6660]"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                disabled={!newRoomName.trim()}
-                onClick={() => {
-                  onCreateRoom(newRoomName.trim(), newRoomDesc.trim());
-                  setNewRoomName('');
-                  setNewRoomDesc('');
-                  setShowCreateRoomModal(false);
-                }}
-                className="px-4 py-2 rounded-xl bg-[#1D4ED8] disabled:opacity-40 text-white text-xs font-semibold"
-              >
-                创建
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* Family Switcher Modal */}
       {showFamilySwitcherModal && (

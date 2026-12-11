@@ -24,6 +24,7 @@ import com.familychat.shared.MessageDto
 import com.familychat.shared.PasscodeAuthRequest
 import com.familychat.shared.RoomDto
 import com.familychat.shared.ServerInfoDto
+import com.familychat.shared.UpdateRoomVisibilityRequest
 import com.familychat.shared.WsClientFrame
 import com.familychat.shared.WsServerFrame
 import io.ktor.http.HttpHeaders
@@ -124,6 +125,19 @@ class KtorChatEngine(
         }
         if (configDao.getValue(KEY_FAMILY_CIPHER_KEY).isNullOrBlank()) {
             configDao.setValue(ServerConfigEntity(KEY_FAMILY_CIPHER_KEY, AuthSecurity.generateFamilyCipherKey()))
+        }
+        if (db.roomDao().findById(PUBLIC_ROOM_ID) == null) {
+            db.roomDao().insert(
+                RoomEntity(
+                    id = PUBLIC_ROOM_ID,
+                    name = "家庭公屏",
+                    description = "全体家庭成员公屏聊天",
+                    createdAt = 1L,
+                    isPublic = true,
+                    visibleToAll = true,
+                    visibleMemberIdsCsv = ""
+                )
+            )
         }
     }
 
@@ -527,51 +541,93 @@ class KtorChatEngine(
                 }
 
                 get("/api/v1/rooms") {
-                    authenticate(call) ?: return@get
-                    val rooms = db.roomDao().getAll().map { room ->
-                        val last = db.messageDao().getLastByRoom(room.id)
-                        RoomDto(
-                            id = room.id,
-                            name = room.name,
-                            description = room.description,
-                            createdAt = room.createdAt,
-                            lastMessagePreview = if (last != null) "[加密消息]" else null,
-                            lastMessageAt = last?.createdAt
-                        )
-                    }
+                    val member = authenticate(call) ?: return@get
+                    ensureDefaults()
+                    val rooms = db.roomDao().getAll()
+                        .filter { canMemberAccessRoom(member, it) }
+                        .map { room ->
+                            val last = db.messageDao().getLastByRoom(room.id)
+                            room.toDto(last)
+                        }
                     call.respond(rooms)
                 }
 
                 post("/api/v1/rooms") {
-                    authenticate(call) ?: return@post
+                    authenticateAdmin(call) ?: return@post
                     val req = call.receive<CreateRoomRequest>()
                     val cleanName = req.name.trim()
                     if (cleanName.isEmpty()) {
-                        call.respond(HttpStatusCode.BadRequest, ErrorResponse("房间名称不能为空"))
+                        call.respond(HttpStatusCode.BadRequest, ErrorResponse("频道名称不能为空"))
                         return@post
                     }
+                    val allowedIds = req.visibleMemberIds.map { it.trim() }.filter { it.isNotBlank() }.distinct()
                     val room = RoomEntity(
                         id = UUID.randomUUID().toString(),
                         name = cleanName,
                         description = req.description.trim(),
-                        createdAt = System.currentTimeMillis()
+                        createdAt = System.currentTimeMillis(),
+                        isPublic = false,
+                        visibleToAll = req.visibleToAll,
+                        visibleMemberIdsCsv = if (req.visibleToAll) "" else allowedIds.joinToString(",")
                     )
                     db.roomDao().insert(room)
-                    val dto = RoomDto(
-                        id = room.id,
-                        name = room.name,
-                        description = room.description,
-                        createdAt = room.createdAt
-                    )
-                    broadcastFrame(WsServerFrame.RoomCreated(dto))
+                    val dto = room.toDto()
+                    broadcastRoomUpdate(room, WsServerFrame.RoomCreated(dto), notifyInaccessibleRemoved = false)
                     call.respond(HttpStatusCode.Created, dto)
                 }
 
-                get("/api/v1/rooms/{roomId}/messages") {
-                    authenticate(call) ?: return@get
+                post("/api/v1/admin/rooms/{roomId}/visibility") {
+                    authenticateAdmin(call) ?: return@post
                     val roomId = call.parameters["roomId"] ?: ""
-                    if (db.roomDao().findById(roomId) == null) {
-                        call.respond(HttpStatusCode.NotFound, ErrorResponse("房间不存在"))
+                    val existing = db.roomDao().findById(roomId)
+                    if (existing == null) {
+                        call.respond(HttpStatusCode.NotFound, ErrorResponse("频道不存在"))
+                        return@post
+                    }
+                    if (existing.isPublic) {
+                        call.respond(HttpStatusCode.BadRequest, ErrorResponse("家庭公屏默认全员可见，无需单独限制"))
+                        return@post
+                    }
+                    val req = call.receive<UpdateRoomVisibilityRequest>()
+                    val allowedIds = req.visibleMemberIds.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+                    val csv = if (req.visibleToAll) "" else allowedIds.joinToString(",")
+                    db.roomDao().updateVisibility(roomId, req.visibleToAll, csv)
+                    val updated = db.roomDao().findById(roomId) ?: existing.copy(
+                        visibleToAll = req.visibleToAll,
+                        visibleMemberIdsCsv = csv
+                    )
+                    val dto = updated.toDto(db.messageDao().getLastByRoom(roomId))
+                    broadcastRoomUpdate(updated, WsServerFrame.RoomUpdated(dto), notifyInaccessibleRemoved = true)
+                    call.respond(dto)
+                }
+
+                delete("/api/v1/admin/rooms/{roomId}") {
+                    authenticateAdmin(call) ?: return@delete
+                    val roomId = call.parameters["roomId"] ?: ""
+                    val existing = db.roomDao().findById(roomId)
+                    if (existing == null) {
+                        call.respond(HttpStatusCode.NotFound, ErrorResponse("频道不存在"))
+                        return@delete
+                    }
+                    if (existing.isPublic) {
+                        call.respond(HttpStatusCode.BadRequest, ErrorResponse("默认家庭公屏不可删除"))
+                        return@delete
+                    }
+                    db.roomDao().deleteById(roomId)
+                    broadcastFrame(WsServerFrame.RoomRemoved(roomId))
+                    call.respond(mapOf("ok" to "true"))
+                }
+
+                get("/api/v1/rooms/{roomId}/messages") {
+                    val member = authenticate(call) ?: return@get
+                    val roomId = call.parameters["roomId"] ?: ""
+                    val room = db.roomDao().findById(roomId)
+                    if (room == null) {
+                        call.respond(HttpStatusCode.NotFound, ErrorResponse("频道不存在"))
+                        return@get
+                    }
+                    if (!canMemberAccessRoom(member, room)) {
+                        call.respond(HttpStatusCode.Forbidden, ErrorResponse("您未被授权查看该频道"))
                         return@get
                     }
                     val limit = call.request.queryParameters["limit"]?.toIntOrNull()?.coerceIn(1, 300) ?: 150
@@ -919,8 +975,13 @@ class KtorChatEngine(
                     sendToSession(session, WsServerFrame.ErrorFrame("消息密文或随机向量不能为空"))
                     return
                 }
-                if (db.roomDao().findById(frame.roomId) == null) {
-                    sendToSession(session, WsServerFrame.ErrorFrame("目标房间不存在"))
+                val room = db.roomDao().findById(frame.roomId)
+                if (room == null) {
+                    sendToSession(session, WsServerFrame.ErrorFrame("目标频道不存在"))
+                    return
+                }
+                if (!canMemberAccessRoom(sender, room)) {
+                    sendToSession(session, WsServerFrame.ErrorFrame("您未被授权在该频道发言"))
                     return
                 }
                 val messageId = frame.clientMessageId.ifBlank { UUID.randomUUID().toString() }
@@ -940,15 +1001,89 @@ class KtorChatEngine(
                     createdAt = System.currentTimeMillis()
                 )
                 db.messageDao().insert(entity)
-                broadcastFrame(WsServerFrame.NewMessage(entity.toDto()))
+                broadcastMessageToRoom(room, WsServerFrame.NewMessage(entity.toDto()))
             }
         }
     }
+
+    private fun parseMemberIdsCsv(csv: String): List<String> =
+        csv.split(',').map { it.trim() }.filter { it.isNotBlank() }.distinct()
+
+    private suspend fun isMemberAdmin(member: MemberEntity): Boolean {
+        if (member.isAdmin) return true
+        val authorizedAdmin = db.configDao().getValue(KEY_AUTHORIZED_ADMIN) ?: ""
+        val normalizedAdmin = HearthProtocol.normalizePhone(authorizedAdmin)
+        return normalizedAdmin.isNotBlank() &&
+            HearthProtocol.normalizePhone(member.phone).equals(normalizedAdmin, ignoreCase = true)
+    }
+
+    private suspend fun canMemberAccessRoom(member: MemberEntity, room: RoomEntity): Boolean {
+        if (room.isPublic || room.visibleToAll || isMemberAdmin(member)) return true
+        return member.id in parseMemberIdsCsv(room.visibleMemberIdsCsv)
+    }
+
+    private fun RoomEntity.toDto(lastMessage: MessageEntity? = null) = RoomDto(
+        id = id,
+        name = name,
+        description = description,
+        createdAt = createdAt,
+        lastMessagePreview = if (lastMessage != null) "[加密消息]" else null,
+        lastMessageAt = lastMessage?.createdAt,
+        isPublic = isPublic,
+        visibleToAll = visibleToAll,
+        visibleMemberIds = parseMemberIdsCsv(visibleMemberIdsCsv)
+    )
 
     private suspend fun broadcastPresence() {
         val onlineIds = connections.keys.toSet()
         val members = db.memberDao().getAll().map { it.toDto(online = it.id in onlineIds) }
         broadcastFrame(WsServerFrame.Presence(members))
+    }
+
+    private suspend fun broadcastMessageToRoom(room: RoomEntity, frame: WsServerFrame) {
+        if (room.isPublic || room.visibleToAll) {
+            broadcastFrame(frame)
+            return
+        }
+        val encoded = json.encodeToString<WsServerFrame>(frame)
+        val allMembers = db.memberDao().getAll().associateBy { it.id }
+        val allowedSet = parseMemberIdsCsv(room.visibleMemberIdsCsv).toSet()
+        broadcastMutex.withLock {
+            connections.forEach { (memberId, sessions) ->
+                val member = allMembers[memberId]
+                val canSee = member != null && (isMemberAdmin(member) || memberId in allowedSet)
+                if (canSee) {
+                    sessions.forEach { session ->
+                        runCatching { session.send(Frame.Text(encoded)) }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun broadcastRoomUpdate(
+        room: RoomEntity,
+        visibleFrame: WsServerFrame,
+        notifyInaccessibleRemoved: Boolean
+    ) {
+        val visibleEncoded = json.encodeToString<WsServerFrame>(visibleFrame)
+        val removedEncoded = if (notifyInaccessibleRemoved) {
+            json.encodeToString<WsServerFrame>(WsServerFrame.RoomRemoved(room.id))
+        } else null
+        val allMembers = db.memberDao().getAll().associateBy { it.id }
+        val allowedSet = parseMemberIdsCsv(room.visibleMemberIdsCsv).toSet()
+        broadcastMutex.withLock {
+            connections.forEach { (memberId, sessions) ->
+                val member = allMembers[memberId] ?: return@forEach
+                val canSee = room.isPublic || room.visibleToAll || isMemberAdmin(member) || memberId in allowedSet
+                val payload = if (canSee) visibleEncoded else removedEncoded
+                if (payload != null) {
+                    sessions.forEach { session ->
+                        runCatching { session.send(Frame.Text(payload)) }
+                    }
+                }
+            }
+        }
     }
 
     private suspend fun broadcastFrame(frame: WsServerFrame) {
@@ -1000,6 +1135,7 @@ class KtorChatEngine(
     )
 
     companion object {
+        const val PUBLIC_ROOM_ID = "public-square"
         const val KEY_FAMILY_NAME = "family_name"
         const val KEY_SERVER_SECRET = "server_secret"
         const val KEY_FAMILY_ID = "bound_family_id"

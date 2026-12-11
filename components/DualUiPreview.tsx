@@ -117,12 +117,20 @@ const INITIAL_FAMILIES: FamilyBackendInstance[] = [
       { id: 'u-mia', phone: '13800138001', displayName: 'Mia', roleLabel: '成员', online: true, pin: '1234', isAdmin: false },
     ],
     rooms: [
-      { id: 'general-1', name: '主频道', description: '端到端加密消息频道', createdAt: 1700000000000 },
+      {
+        id: 'public-square',
+        name: '家庭公屏',
+        description: '全体家庭成员公屏聊天',
+        createdAt: 1700000000000,
+        isPublic: true,
+        visibleToAll: true,
+        visibleMemberIds: [],
+      },
     ],
     messages: [
       {
         id: 'm-1',
-        roomId: 'general-1',
+        roomId: 'public-square',
         senderId: 'u-mia',
         senderName: 'Mia',
         senderRole: '成员',
@@ -133,7 +141,7 @@ const INITIAL_FAMILIES: FamilyBackendInstance[] = [
       },
       {
         id: 'm-2',
-        roomId: 'general-1',
+        roomId: 'public-square',
         senderId: 'u-alex',
         senderName: 'Alex',
         senderRole: '管理员',
@@ -187,12 +195,20 @@ const INITIAL_FAMILIES: FamilyBackendInstance[] = [
       { id: 'u2-kai', phone: '13900139001', displayName: 'Kai', roleLabel: '成员', online: true, pin: '1234', isAdmin: false },
     ],
     rooms: [
-      { id: 'general-2', name: '主频道', description: '端到端加密消息频道', createdAt: 1700000010000 },
+      {
+        id: 'public-square',
+        name: '家庭公屏',
+        description: '全体家庭成员公屏聊天',
+        createdAt: 1700000010000,
+        isPublic: true,
+        visibleToAll: true,
+        visibleMemberIds: [],
+      },
     ],
     messages: [
       {
         id: 'm2-1',
-        roomId: 'general-2',
+        roomId: 'public-square',
         senderId: 'u2-leo',
         senderName: 'Leo',
         senderRole: '管理员',
@@ -258,6 +274,17 @@ export default function DualUiPreview() {
     families.find((f) => f.key === activeAccount?.familyKey) ?? families[0];
   const activeBackendFamily =
     families.find((f) => f.key === activeBackendKey) ?? families[0];
+  const currentFrontendMember =
+    activeAccount && activeAccount.loggedIn
+      ? activeFrontendFamily.members.find((m) => m.id === activeAccount.userId) ?? null
+      : null;
+  const visibleFrontendRooms = activeFrontendFamily.rooms.filter((room) => {
+    if (room.isPublic || room.visibleToAll !== false) return true;
+    if (currentFrontendMember?.isAdmin) return true;
+    return currentFrontendMember
+      ? (room.visibleMemberIds ?? []).includes(currentFrontendMember.id)
+      : false;
+  });
 
   const activeConsoleAdmin = consoleAdminByFamily[activeBackendFamily.key] ?? {
     configured: false,
@@ -577,7 +604,7 @@ export default function DualUiPreview() {
           <FrontendChatView
             server={activeFrontendFamily.server}
             members={activeFrontendFamily.members}
-            rooms={activeFrontendFamily.rooms}
+            rooms={visibleFrontendRooms}
             messages={activeFrontendFamily.messages}
             currentUserId={activeAccount?.userId ?? ''}
             savedAccounts={savedAccounts}
@@ -607,18 +634,42 @@ export default function DualUiPreview() {
               );
             }}
             onConnectWithPasscode={handleConnectWithPasscode}
-            onCreateRoom={(name, description) => {
+            onCreateRoom={(name, description, visibleToAll, visibleMemberIds) => {
               updateFamily(activeFrontendFamily.key, (fam) => ({
                 ...fam,
                 rooms: [
                   ...fam.rooms,
                   {
-                    id: `room-${fam.rooms.length + 1}`,
+                    id: `room-${fam.rooms.length + 1}-${Date.now()}`,
                     name,
                     description: description || '端到端加密频道',
-                    createdAt: BASE_TIME,
+                    createdAt: BASE_TIME + fam.rooms.length * 1000,
+                    isPublic: false,
+                    visibleToAll,
+                    visibleMemberIds: visibleToAll ? [] : visibleMemberIds,
                   },
                 ],
+              }));
+            }}
+            onUpdateRoomVisibility={(roomId, visibleToAll, visibleMemberIds) => {
+              updateFamily(activeFrontendFamily.key, (fam) => ({
+                ...fam,
+                rooms: fam.rooms.map((r) =>
+                  r.id === roomId && !r.isPublic
+                    ? {
+                        ...r,
+                        visibleToAll,
+                        visibleMemberIds: visibleToAll ? [] : visibleMemberIds,
+                      }
+                    : r
+                ),
+              }));
+            }}
+            onDeleteRoom={(roomId) => {
+              updateFamily(activeFrontendFamily.key, (fam) => ({
+                ...fam,
+                rooms: fam.rooms.filter((r) => r.id !== roomId || r.isPublic),
+                messages: fam.messages.filter((m) => m.roomId !== roomId),
               }));
             }}
             onSendMessage={(roomId, text, passphrase) => {

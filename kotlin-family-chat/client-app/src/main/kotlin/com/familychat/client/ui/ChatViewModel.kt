@@ -653,12 +653,41 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 handleUnauthorizedSession("登录凭证已失效（密码已重置或已被移除），请重新登录")
                 return@launch
             }
+            val loadedRooms = roomsResult.getOrDefault(current.rooms)
+            val resolvedRoom = current.activeRoom?.let { active ->
+                loadedRooms.firstOrNull { it.id == active.id }
+            } ?: loadedRooms.firstOrNull { it.isPublic } ?: loadedRooms.firstOrNull()
+
             _uiState.update {
                 if (it.serverUrl != expectedServerUrl || it.token != expectedToken) it
                 else it.copy(
-                    rooms = roomsResult.getOrDefault(it.rooms),
-                    members = membersResult.getOrDefault(it.members)
+                    rooms = loadedRooms,
+                    members = membersResult.getOrDefault(it.members),
+                    activeRoom = resolvedRoom
                 )
+            }
+
+            if (resolvedRoom != null) {
+                val msgRes = apiClient.fetchMessages(expectedServerUrl, expectedToken, resolvedRoom.id)
+                val msgAuthErr = msgRes.exceptionOrNull() as? UnauthorizedSessionException
+                if (msgAuthErr != null) {
+                    val latest = _uiState.value
+                    if (latest.serverUrl == expectedServerUrl && latest.token == expectedToken) {
+                        handleUnauthorizedSession("登录凭证已失效（密码已重置或已被移除），请重新登录")
+                    }
+                    return@launch
+                }
+                msgRes.onSuccess { list ->
+                    val decrypted = list.map { decryptDto(it) }
+                    _uiState.update { cur ->
+                        if (cur.serverUrl == expectedServerUrl &&
+                            cur.token == expectedToken &&
+                            cur.activeRoom?.id == resolvedRoom.id
+                        ) {
+                            cur.copy(messages = decrypted)
+                        } else cur
+                    }
+                }
             }
         }
 
@@ -717,13 +746,50 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                             }
 
                             is WsServerFrame.RoomCreated -> {
+                                var shouldLoadCreated = false
                                 _uiState.update { current ->
-                                    if (current.rooms.any { it.id == frame.room.id }) {
-                                        current
+                                    val nextRooms = if (current.rooms.any { it.id == frame.room.id }) {
+                                        current.rooms.map { if (it.id == frame.room.id) frame.room else it }
                                     } else {
-                                        current.copy(rooms = current.rooms + frame.room)
+                                        current.rooms + frame.room
                                     }
+                                    val nextActive = current.activeRoom ?: nextRooms.firstOrNull { it.isPublic } ?: frame.room
+                                    shouldLoadCreated = current.activeRoom == null && nextActive.id == frame.room.id
+                                    current.copy(rooms = nextRooms, activeRoom = nextActive)
                                 }
+                                if (shouldLoadCreated) {
+                                    selectRoom(frame.room)
+                                }
+                            }
+
+                            is WsServerFrame.RoomUpdated -> {
+                                _uiState.update { current ->
+                                    val nextRooms = if (current.rooms.any { it.id == frame.room.id }) {
+                                        current.rooms.map { if (it.id == frame.room.id) frame.room else it }
+                                    } else {
+                                        current.rooms + frame.room
+                                    }
+                                    val nextActive = if (current.activeRoom?.id == frame.room.id) frame.room else current.activeRoom
+                                    current.copy(rooms = nextRooms, activeRoom = nextActive)
+                                }
+                            }
+
+                            is WsServerFrame.RoomRemoved -> {
+                                var fallbackRoom: RoomDto? = null
+                                _uiState.update { current ->
+                                    val nextRooms = current.rooms.filterNot { it.id == frame.roomId }
+                                    val removedActive = current.activeRoom?.id == frame.roomId
+                                    val nextActive = if (removedActive) {
+                                        nextRooms.firstOrNull { it.isPublic } ?: nextRooms.firstOrNull()
+                                    } else current.activeRoom
+                                    if (removedActive) fallbackRoom = nextActive
+                                    current.copy(
+                                        rooms = nextRooms,
+                                        activeRoom = nextActive,
+                                        messages = if (removedActive) emptyList() else current.messages
+                                    )
+                                }
+                                fallbackRoom?.let { selectRoom(it) }
                             }
 
                             is WsServerFrame.Presence -> {
@@ -771,11 +837,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun openRoom(room: RoomDto) {
+    fun selectRoom(room: RoomDto) {
         val state = _uiState.value
         val requestedRoomId = room.id
         viewModelScope.launch {
-            _uiState.update { it.copy(activeRoom = room, route = ClientRoute.CHAT, loading = true, messages = emptyList()) }
+            _uiState.update { it.copy(activeRoom = room, loading = true, messages = emptyList()) }
             val result = apiClient.fetchMessages(state.serverUrl, state.token, requestedRoomId)
             result.onSuccess { list ->
                 val decrypted = list.map { decryptDto(it) }
@@ -794,30 +860,127 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun backToRooms() {
-        _uiState.update { it.copy(route = ClientRoute.ROOMS, activeRoom = null, messages = emptyList()) }
+    fun openRoom(room: RoomDto) {
+        selectRoom(room)
     }
 
-    fun createRoom(name: String, description: String) {
+    fun backToRooms() {
+        _uiState.update { it.copy(route = ClientRoute.ROOMS) }
+    }
+
+    fun createRoom(
+        name: String,
+        description: String,
+        visibleToAll: Boolean = true,
+        visibleMemberIds: List<String> = emptyList()
+    ) {
         val state = _uiState.value
+        if (state.currentUser?.isAdmin != true) {
+            _uiState.update { it.copy(error = "仅管理员可创建家庭频道") }
+            return
+        }
         viewModelScope.launch {
-            apiClient.createRoom(state.serverUrl, state.token, name, description)
+            _uiState.update { it.copy(loading = true, error = null) }
+            apiClient.createRoom(
+                baseUrl = state.serverUrl,
+                token = state.token,
+                name = name,
+                description = description,
+                visibleToAll = visibleToAll,
+                visibleMemberIds = visibleMemberIds
+            )
                 .onSuccess { created ->
                     _uiState.update { current ->
-                        if (current.rooms.any { it.id == created.id }) current
-                        else current.copy(rooms = current.rooms + created)
+                        val nextRooms = if (current.rooms.any { it.id == created.id }) {
+                            current.rooms
+                        } else {
+                            current.rooms + created
+                        }
+                        current.copy(
+                            loading = false,
+                            rooms = nextRooms,
+                            activeRoom = current.activeRoom ?: created,
+                            notice = "已创建频道「${created.name}」"
+                        )
                     }
                 }
                 .onFailure { err ->
-                    _uiState.update { it.copy(error = err.message) }
+                    _uiState.update { it.copy(loading = false, error = err.message) }
                 }
         }
+    }
+
+    fun updateRoomVisibility(
+        roomId: String,
+        visibleToAll: Boolean,
+        visibleMemberIds: List<String>
+    ) {
+        val state = _uiState.value
+        if (state.currentUser?.isAdmin != true) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(loading = true, error = null) }
+            apiClient.updateRoomVisibility(
+                baseUrl = state.serverUrl,
+                token = state.token,
+                roomId = roomId,
+                visibleToAll = visibleToAll,
+                visibleMemberIds = visibleMemberIds
+            ).onSuccess { updated ->
+                _uiState.update { current ->
+                    current.copy(
+                        loading = false,
+                        rooms = current.rooms.map { if (it.id == updated.id) updated else it },
+                        activeRoom = if (current.activeRoom?.id == updated.id) updated else current.activeRoom,
+                        notice = "已更新「${updated.name}」的可见成员"
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(loading = false, error = err.message ?: "更新频道权限失败") }
+            }
+        }
+    }
+
+    fun deleteRoom(roomId: String) {
+        val state = _uiState.value
+        if (state.currentUser?.isAdmin != true) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(loading = true, error = null) }
+            apiClient.deleteRoom(state.serverUrl, state.token, roomId).onSuccess {
+                var fallbackRoom: RoomDto? = null
+                _uiState.update { current ->
+                    val nextRooms = current.rooms.filterNot { it.id == roomId }
+                    val removedActive = current.activeRoom?.id == roomId
+                    val nextActive = if (removedActive) {
+                        nextRooms.firstOrNull { it.isPublic } ?: nextRooms.firstOrNull()
+                    } else current.activeRoom
+                    if (removedActive) fallbackRoom = nextActive
+                    current.copy(
+                        loading = false,
+                        rooms = nextRooms,
+                        activeRoom = nextActive,
+                        messages = if (removedActive) emptyList() else current.messages,
+                        notice = "已删除该频道"
+                    )
+                }
+                fallbackRoom?.let { selectRoom(it) }
+            }.onFailure { err ->
+                _uiState.update { it.copy(loading = false, error = err.message ?: "删除频道失败") }
+            }
+        }
+    }
+
+    fun sendVoiceMessage(durationSeconds: Int, base64Audio: String) {
+        val safeDuration = durationSeconds.coerceIn(1, 120)
+        sendMessage("__HEARTH_VOICE__:$safeDuration:$base64Audio")
     }
 
     fun sendMessage(plaintext: String) {
         val trimmed = plaintext.trim()
         val currentState = _uiState.value
-        val room = currentState.activeRoom ?: return
+        val room = currentState.activeRoom
+            ?: currentState.rooms.firstOrNull { it.isPublic }
+            ?: currentState.rooms.firstOrNull()
+            ?: return
         if (!currentState.wsConnected) {
             _uiState.update { it.copy(error = "当前连接重连中，请稍候再试") }
             return
@@ -852,12 +1015,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(loading = true, error = null) }
             val overviewRes = apiClient.fetchAdminOverview(state.serverUrl, state.token)
             val membersRes = apiClient.fetchMembers(state.serverUrl, state.token)
+            val roomsRes = apiClient.fetchRooms(state.serverUrl, state.token)
             overviewRes.onSuccess { overview ->
                 _uiState.update {
                     it.copy(
                         loading = false,
                         adminOverview = overview,
                         members = membersRes.getOrDefault(it.members),
+                        rooms = roomsRes.getOrDefault(it.rooms),
                         route = ClientRoute.ADMIN_CONSOLE
                     )
                 }
@@ -878,12 +1043,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(loading = true, error = null) }
             val overviewRes = apiClient.fetchAdminOverview(state.serverUrl, state.token)
             val membersRes = apiClient.fetchMembers(state.serverUrl, state.token)
+            val roomsRes = apiClient.fetchRooms(state.serverUrl, state.token)
             overviewRes.onSuccess { overview ->
                 _uiState.update {
                     it.copy(
                         loading = false,
                         adminOverview = overview,
-                        members = membersRes.getOrDefault(it.members)
+                        members = membersRes.getOrDefault(it.members),
+                        rooms = roomsRes.getOrDefault(it.rooms)
                     )
                 }
             }.onFailure { err ->

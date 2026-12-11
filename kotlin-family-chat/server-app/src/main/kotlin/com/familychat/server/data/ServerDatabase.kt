@@ -45,7 +45,10 @@ data class RoomEntity(
     @PrimaryKey val id: String,
     val name: String,
     val description: String,
-    val createdAt: Long
+    val createdAt: Long,
+    val isPublic: Boolean = false,
+    val visibleToAll: Boolean = true,
+    val visibleMemberIdsCsv: String = ""
 )
 
 @Entity(tableName = "messages")
@@ -167,6 +170,12 @@ interface RoomDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insert(room: RoomEntity)
 
+    @Query("UPDATE rooms SET visibleToAll = :visibleToAll, visibleMemberIdsCsv = :visibleMemberIdsCsv WHERE id = :roomId")
+    suspend fun updateVisibility(roomId: String, visibleToAll: Boolean, visibleMemberIdsCsv: String)
+
+    @Query("DELETE FROM rooms WHERE id = :roomId")
+    suspend fun deleteById(roomId: String)
+
     @Query("DELETE FROM rooms")
     suspend fun deleteAll()
 
@@ -234,7 +243,7 @@ interface ExtractedFormDao {
         ServerConfigEntity::class,
         ExtractedFormEntity::class
     ],
-    version = 6,
+    version = 7,
     exportSchema = false
 )
 abstract class ServerDatabase : RoomDatabase() {
@@ -306,6 +315,14 @@ abstract class ServerDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE rooms ADD COLUMN isPublic INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE rooms ADD COLUMN visibleToAll INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE rooms ADD COLUMN visibleMemberIdsCsv TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun getInstance(context: Context): ServerDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -318,7 +335,8 @@ abstract class ServerDatabase : RoomDatabase() {
                         MIGRATION_2_3,
                         MIGRATION_3_4,
                         MIGRATION_4_5,
-                        MIGRATION_5_6
+                        MIGRATION_5_6,
+                        MIGRATION_6_7
                     )
                     .build()
                     .also { INSTANCE = it }

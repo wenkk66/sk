@@ -19,6 +19,7 @@ import com.familychat.shared.PasscodeAuthRequest
 import com.familychat.shared.RoomDto
 import com.familychat.shared.ServerInfoDto
 import com.familychat.shared.TunnelOpsHealthResponse
+import com.familychat.shared.UpdateRoomVisibilityRequest
 import com.familychat.shared.WsClientFrame
 import com.familychat.shared.WsServerFrame
 import io.ktor.client.HttpClient
@@ -174,14 +175,54 @@ class ChatApiClient {
         baseUrl: String,
         token: String,
         name: String,
-        description: String
+        description: String,
+        visibleToAll: Boolean = true,
+        visibleMemberIds: List<String> = emptyList()
     ): Result<RoomDto> = runCatching {
         val resp = client.post("${normalizeUrl(baseUrl)}/api/v1/rooms") {
             header(HttpHeaders.Authorization, "Bearer $token")
             contentType(ContentType.Application.Json)
-            setBody(CreateRoomRequest(name = name, description = description))
+            setBody(
+                CreateRoomRequest(
+                    name = name,
+                    description = description,
+                    visibleToAll = visibleToAll,
+                    visibleMemberIds = visibleMemberIds
+                )
+            )
         }
         ensureSuccess(resp).body()
+    }
+
+    suspend fun updateRoomVisibility(
+        baseUrl: String,
+        token: String,
+        roomId: String,
+        visibleToAll: Boolean,
+        visibleMemberIds: List<String>
+    ): Result<RoomDto> = runCatching {
+        val resp = client.post("${normalizeUrl(baseUrl)}/api/v1/admin/rooms/$roomId/visibility") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+            contentType(ContentType.Application.Json)
+            setBody(
+                UpdateRoomVisibilityRequest(
+                    visibleToAll = visibleToAll,
+                    visibleMemberIds = visibleMemberIds
+                )
+            )
+        }
+        ensureSuccess(resp).body()
+    }
+
+    suspend fun deleteRoom(
+        baseUrl: String,
+        token: String,
+        roomId: String
+    ): Result<Unit> = runCatching {
+        val resp = client.delete("${normalizeUrl(baseUrl)}/api/v1/admin/rooms/$roomId") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+        }
+        ensureSuccess(resp)
     }
 
     suspend fun fetchMessages(

@@ -131,13 +131,24 @@ data class RoomDto(
     val description: String,
     val createdAt: Long,
     val lastMessagePreview: String? = null,
-    val lastMessageAt: Long? = null
+    val lastMessageAt: Long? = null,
+    val isPublic: Boolean = false,
+    val visibleToAll: Boolean = true,
+    val visibleMemberIds: List<String> = emptyList()
 )
 
 @Serializable
 data class CreateRoomRequest(
     val name: String,
-    val description: String = ""
+    val description: String = "",
+    val visibleToAll: Boolean = true,
+    val visibleMemberIds: List<String> = emptyList()
+)
+
+@Serializable
+data class UpdateRoomVisibilityRequest(
+    val visibleToAll: Boolean = true,
+    val visibleMemberIds: List<String> = emptyList()
 )
 
 @Serializable
@@ -242,6 +253,14 @@ sealed interface WsServerFrame {
     @Serializable
     @SerialName("room_created")
     data class RoomCreated(val room: RoomDto) : WsServerFrame
+
+    @Serializable
+    @SerialName("room_updated")
+    data class RoomUpdated(val room: RoomDto) : WsServerFrame
+
+    @Serializable
+    @SerialName("room_removed")
+    data class RoomRemoved(val roomId: String) : WsServerFrame
 
     @Serializable
     @SerialName("presence")
