@@ -55,7 +55,7 @@ data class ConsoleAuthState(
 class ServerAdminViewModel(application: Application) : AndroidViewModel(application) {
     private val db = ServerDatabase.getInstance(application)
     val downloadManager = ModelDownloadManager(application, viewModelScope)
-    private val aiEngine = OfflineAiEngine(application)
+    private val aiEngine = OfflineAiEngine.getInstance(application)
 
     private val _consoleAuth = MutableStateFlow(ConsoleAuthState())
     val consoleAuth: StateFlow<ConsoleAuthState> = _consoleAuth.asStateFlow()
@@ -507,7 +507,6 @@ class ServerAdminViewModel(application: Application) : AndroidViewModel(applicat
 
     override fun onCleared() {
         downloadManager.cancelDownload()
-        aiEngine.close()
         super.onCleared()
     }
 

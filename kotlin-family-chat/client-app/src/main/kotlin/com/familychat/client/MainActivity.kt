@@ -1,9 +1,13 @@
 package com.familychat.client
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.MediaPlayer
 import android.media.MediaRecorder
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Base64
@@ -12,10 +16,13 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,6 +33,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -34,17 +42,22 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AdminPanelSettings
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockReset
 import androidx.compose.material.icons.filled.Mic
@@ -54,7 +67,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.SwapHoriz
-import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -73,6 +86,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -92,7 +106,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -114,8 +130,11 @@ import com.familychat.client.ui.DecryptedMessage
 import com.familychat.shared.HearthProtocol
 import com.familychat.shared.MemberDto
 import com.familychat.shared.RoomDto
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -293,6 +312,7 @@ private fun HearthClientApp(state: ChatUiState, viewModel: ChatViewModel) {
                     onSelectRoom = viewModel::selectRoom,
                     onSend = viewModel::sendMessage,
                     onSendVoice = viewModel::sendVoiceMessage,
+                    onSendImage = viewModel::sendImageMessage,
                     onShowHint = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
                     onOpenAdminConsole = viewModel::openAdminConsole,
                     onSwitchAccount = viewModel::switchAccount,
@@ -308,9 +328,7 @@ private fun HearthClientApp(state: ChatUiState, viewModel: ChatViewModel) {
                     onAuthorizePhone = viewModel::authorizePhone,
                     onResyncPhone = viewModel::resyncAuthorizedPhone,
                     onRevokeAuthorizedPhone = viewModel::revokeAuthorizedPhone,
-                    onCreateRoom = viewModel::createRoom,
-                    onUpdateRoomVisibility = viewModel::updateRoomVisibility,
-                    onDeleteRoom = viewModel::deleteRoom,
+                    onUpdateRoomConfig = viewModel::updateRoomConfig,
                     onResetMemberPin = viewModel::adminResetPin,
                     onRemoveMember = viewModel::adminRemoveMember
                 )
@@ -601,6 +619,7 @@ private fun RoomsScreen(
     onSelectRoom: (RoomDto) -> Unit,
     onSend: (String) -> Unit,
     onSendVoice: (Int, String) -> Unit,
+    onSendImage: (String, String, String) -> Unit,
     onShowHint: (String) -> Unit,
     onOpenAdminConsole: () -> Unit,
     onSwitchAccount: (String) -> Unit,
@@ -613,6 +632,9 @@ private fun RoomsScreen(
     var reloginTarget by remember { mutableStateOf<SavedFamilyAccount?>(null) }
     var reloginPassword by remember { mutableStateOf("") }
     var draft by remember { mutableStateOf("") }
+    var pendingImageBase64 by remember { mutableStateOf<String?>(null) }
+    var pendingImageMimeType by remember { mutableStateOf("image/jpeg") }
+    var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var isRecording by remember { mutableStateOf(false) }
     var cancelVoicePending by remember { mutableStateOf(false) }
     var recordingSeconds by remember { mutableIntStateOf(0) }
@@ -648,6 +670,21 @@ private fun RoomsScreen(
     ) { granted ->
         if (!granted) {
             onShowHint("需要麦克风权限才能发送语音消息")
+        }
+    }
+
+    val imagePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val encoded = encodeImageUriToBase64(context, uri)
+            if (encoded == null) {
+                onShowHint("无法读取该图片，请换一张再试")
+            } else {
+                pendingImageMimeType = encoded.first
+                pendingImageBase64 = encoded.second
+            }
         }
     }
 
@@ -736,12 +773,54 @@ private fun RoomsScreen(
                         val displayRooms = state.rooms.ifEmpty {
                             listOf(
                                 RoomDto(
-                                    id = "public-square",
-                                    name = "家庭公屏",
-                                    description = "全体家庭成员公屏聊天",
+                                    id = HearthProtocol.ROOM_ID_FAMILY,
+                                    name = "家庭",
+                                    description = "家庭日常沟通交流，默认全体成员可见",
                                     createdAt = 1L,
-                                    isPublic = true,
-                                    visibleToAll = true
+                                    isPublic = false,
+                                    visibleToAll = true,
+                                    channelKey = HearthProtocol.CHANNEL_KEY_FAMILY,
+                                    aiEnabled = false
+                                ),
+                                RoomDto(
+                                    id = HearthProtocol.ROOM_ID_HOMEWORK,
+                                    name = "作业",
+                                    description = "发送孩子作业题目或拍照，开启 AI 后自动生成通俗辅导",
+                                    createdAt = 2L,
+                                    isPublic = false,
+                                    visibleToAll = true,
+                                    channelKey = HearthProtocol.CHANNEL_KEY_HOMEWORK,
+                                    aiEnabled = true
+                                ),
+                                RoomDto(
+                                    id = HearthProtocol.ROOM_ID_TABLE,
+                                    name = "表格",
+                                    description = "发送图片或杂乱文本，开启 AI 后自动整理成规范表格",
+                                    createdAt = 3L,
+                                    isPublic = false,
+                                    visibleToAll = true,
+                                    channelKey = HearthProtocol.CHANNEL_KEY_TABLE,
+                                    aiEnabled = true
+                                ),
+                                RoomDto(
+                                    id = HearthProtocol.ROOM_ID_TASKS,
+                                    name = "任务",
+                                    description = "家庭待办分工与事项提醒",
+                                    createdAt = 4L,
+                                    isPublic = false,
+                                    visibleToAll = true,
+                                    channelKey = HearthProtocol.CHANNEL_KEY_TASKS,
+                                    aiEnabled = false
+                                ),
+                                RoomDto(
+                                    id = HearthProtocol.ROOM_ID_PRIVATE,
+                                    name = "私密",
+                                    description = "私密交流频道，可在授权管理中指定可见成员",
+                                    createdAt = 5L,
+                                    isPublic = false,
+                                    visibleToAll = false,
+                                    channelKey = HearthProtocol.CHANNEL_KEY_PRIVATE,
+                                    aiEnabled = false
                                 )
                             )
                         }
@@ -759,15 +838,28 @@ private fun RoomsScreen(
                                         .clip(RoundedCornerShape(12.dp))
                                         .clickable { onSelectRoom(room) }
                                 ) {
-                                    Text(
-                                        text = room.name,
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                        color = if (isSelected) Color.White else HearthInk,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
-                                    )
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text(
+                                            text = room.name,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (isSelected) Color.White else HearthInk,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (room.aiEnabled) {
+                                            Text(
+                                                text = "AI",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (isSelected) Color(0xFFBFDBFE) else Color(0xFF0F6E63)
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -903,7 +995,42 @@ private fun RoomsScreen(
                 HorizontalDivider(color = Color(0xFFFDE68A))
             }
 
-            // Large central public family chat area
+            if (state.activeRoom?.aiEnabled == true) {
+                val aiHintText = when (state.activeRoom.channelKey.ifBlank { state.activeRoom.id }) {
+                    HearthProtocol.CHANNEL_KEY_HOMEWORK, HearthProtocol.ROOM_ID_HOMEWORK ->
+                        "AI 作业辅导已开启：发送作业照片或文字题目，AI 将自动生成通俗易懂的讲解"
+                    HearthProtocol.CHANNEL_KEY_TABLE, HearthProtocol.ROOM_ID_TABLE ->
+                        "AI 表格整理已开启：发送图片或杂乱文本，AI 将自动整理成规范表格"
+                    HearthProtocol.CHANNEL_KEY_TASKS, HearthProtocol.ROOM_ID_TASKS ->
+                        "AI 任务助手已开启：发送事项后将自动整理任务清单"
+                    else ->
+                        "AI 模型已在该频道开启：发送图片或文字后将自动识别回复"
+                }
+                Surface(color = Color(0xFFECFDF5), modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.AutoAwesome,
+                            contentDescription = null,
+                            tint = Color(0xFF0F6E63),
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = aiHintText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFF065F46),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                HorizontalDivider(color = Color(0xFFA7F3D0))
+            }
+
+            // Large central chat area
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -918,13 +1045,14 @@ private fun RoomsScreen(
                     ) {
                         HearthSheet {
                             Text(
-                                text = state.activeRoom?.name ?: "家庭公屏",
+                                text = state.activeRoom?.name ?: "家庭",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                                 color = HearthInk
                             )
                             Text(
-                                text = "在下方输入文字或按住右侧“长按录音”按钮，与家人开始加密对话。",
+                                text = state.activeRoom?.description?.takeIf { it.isNotBlank() }
+                                    ?: "在下方输入文字、选择图片或长按右侧“长按录音”，与家人开始加密对话。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = HearthMuted
                             )
@@ -942,7 +1070,8 @@ private fun RoomsScreen(
                                 message = msg,
                                 isMine = msg.senderId == myUserId,
                                 isPlayingVoice = playingMessageId == msg.id,
-                                onToggleVoice = { base64 -> toggleVoicePlayback(msg.id, base64) }
+                                onToggleVoice = { base64 -> toggleVoicePlayback(msg.id, base64) },
+                                onPreviewImage = { bmp -> previewBitmap = bmp }
                             )
                         }
                     }
@@ -950,21 +1079,83 @@ private fun RoomsScreen(
             }
 
             HorizontalDivider(color = HearthBorder)
-            // Bottom composer: shorter text input + wider right button ("长按录音" / "发送")
+            if (pendingImageBase64 != null) {
+                val thumbBitmap = remember(pendingImageBase64) {
+                    decodeBase64Bitmap(pendingImageBase64)
+                }
+                Surface(color = HearthSurface) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (thumbBitmap != null) {
+                            Image(
+                                bitmap = thumbBitmap.asImageBitmap(),
+                                contentDescription = "待发送图片",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                            )
+                        }
+                        Text(
+                            text = "已选择图片，可附带文字说明后点击发送",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = HearthMuted,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = { pendingImageBase64 = null },
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "移除图片",
+                                tint = HearthMuted,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+                HorizontalDivider(color = HearthBorder)
+            }
+            // Bottom composer: image button + shorter text input + wider right button ("长按录音" / "发送")
             Surface(color = HearthSurface) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        .padding(horizontal = 10.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = HearthCanvas,
+                        border = BorderStroke(1.dp, HearthBorder),
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .clickable { imagePickerLauncher.launch("image/*") }
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = "发送图片",
+                                tint = HearthInk,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+
                     OutlinedTextField(
                         value = draft,
                         onValueChange = { draft = it },
                         placeholder = {
                             Text(
-                                text = "输入消息...",
+                                text = if (activeRoom?.aiEnabled == true) "输入消息或点 + 传图..." else "输入消息...",
                                 color = HearthMuted.copy(alpha = 0.7f),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -981,24 +1172,30 @@ private fun RoomsScreen(
                         maxLines = 3
                     )
 
-                    if (draft.isNotBlank()) {
+                    if (draft.isNotBlank() || pendingImageBase64 != null) {
                         Surface(
                             shape = RoundedCornerShape(22.dp),
                             color = HearthAccent,
                             modifier = Modifier
-                                .widthIn(min = 120.dp)
+                                .widthIn(min = 112.dp)
                                 .height(50.dp)
                                 .clip(RoundedCornerShape(22.dp))
                                 .clickable {
+                                    val imgB64 = pendingImageBase64
                                     val textToSend = draft
-                                    onSend(textToSend)
+                                    if (imgB64 != null) {
+                                        onSendImage(imgB64, pendingImageMimeType, textToSend)
+                                    } else {
+                                        onSend(textToSend)
+                                    }
                                     if (state.wsConnected) {
                                         draft = ""
+                                        pendingImageBase64 = null
                                     }
                                 }
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 16.dp),
+                                modifier = Modifier.padding(horizontal = 14.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.Center
                             ) {
@@ -1226,6 +1423,27 @@ private fun RoomsScreen(
             }
         )
     }
+
+    previewBitmap?.let { bmp ->
+        AlertDialog(
+            onDismissRequest = { previewBitmap = null },
+            title = { Text("图片预览", fontWeight = FontWeight.Bold) },
+            text = {
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = "图片预览",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { previewBitmap = null }) { Text("关闭") }
+            }
+        )
+    }
 }
 
 @Composable
@@ -1301,9 +1519,7 @@ private fun AdminConsoleScreen(
     onAuthorizePhone: (String, String) -> Unit,
     onResyncPhone: (String) -> Unit,
     onRevokeAuthorizedPhone: (String) -> Unit,
-    onCreateRoom: (String, String, Boolean, List<String>) -> Unit,
-    onUpdateRoomVisibility: (String, Boolean, List<String>) -> Unit,
-    onDeleteRoom: (String) -> Unit,
+    onUpdateRoomConfig: (String, Boolean, List<String>, Boolean) -> Unit,
     onResetMemberPin: (String, String) -> Unit,
     onRemoveMember: (String) -> Unit
 ) {
@@ -1311,14 +1527,10 @@ private fun AdminConsoleScreen(
     val clipboard = LocalClipboardManager.current
     var authPhoneInput by remember { mutableStateOf("") }
     var authNoteInput by remember { mutableStateOf("") }
-    var roomNameInput by remember { mutableStateOf("") }
-    var roomDescInput by remember { mutableStateOf("") }
-    var roomVisibleToAll by remember { mutableStateOf(true) }
-    var roomSelectedMemberIds by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var editingRoomVisibility by remember { mutableStateOf<RoomDto?>(null) }
+    var editingRoomConfig by remember { mutableStateOf<RoomDto?>(null) }
     var editVisibleToAll by remember { mutableStateOf(true) }
     var editSelectedMemberIds by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var deletingRoom by remember { mutableStateOf<RoomDto?>(null) }
+    var editAiEnabled by remember { mutableStateOf(false) }
     var resettingMember by remember { mutableStateOf<MemberDto?>(null) }
     var deletingMember by remember { mutableStateOf<MemberDto?>(null) }
     var newPinInput by remember { mutableStateOf("") }
@@ -1573,182 +1785,22 @@ private fun AdminConsoleScreen(
                 }
 
                 item {
-                    val nonAdminMembers = state.members.filter { !it.isAdmin }
                     HearthSheet {
                         Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Text("家庭频道与成员可见授权", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                            Text("家庭频道权限与 AI 模型配置", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                             Text(
-                                text = "在此创建家庭频道，并可指定哪些成员可见该频道；“家庭公屏”默认全体家庭成员可见。",
+                                text = "固定五个专用频道（家庭、作业、表格、任务、私密）；可为每个频道设置可见成员及是否允许调用 AI 模型。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = HearthMuted
                             )
                         }
 
-                        HearthField(
-                            value = roomNameInput,
-                            onValueChange = { roomNameInput = it },
-                            label = "新频道名称",
-                            placeholder = "例如：周末出行、长辈关怀"
-                        )
-                        HearthField(
-                            value = roomDescInput,
-                            onValueChange = { roomDescInput = it },
-                            label = "频道说明（可选）"
-                        )
-
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(
-                                text = "成员可见权限",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                color = HearthInk
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Surface(
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = if (roomVisibleToAll) HearthAccent else HearthInset,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .clickable { roomVisibleToAll = true }
-                                ) {
-                                    Text(
-                                        text = "全部成员可见",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = if (roomVisibleToAll) Color.White else HearthInk,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
-                                    )
-                                }
-                                Surface(
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = if (!roomVisibleToAll) HearthAccent else HearthInset,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .clickable { roomVisibleToAll = false }
-                                ) {
-                                    Text(
-                                        text = "仅指定成员可见",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = if (!roomVisibleToAll) Color.White else HearthInk,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
-                                    )
-                                }
-                            }
-
-                            if (!roomVisibleToAll) {
-                                Surface(
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = Color(0xFFFAFBF9),
-                                    border = BorderStroke(1.dp, HearthBorder),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Column(
-                                        modifier = Modifier.padding(12.dp),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        Text(
-                                            text = "勾选可进入该频道的成员（管理员默认全部可见）：",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = HearthMuted
-                                        )
-                                        if (nonAdminMembers.isEmpty()) {
-                                            Text(
-                                                text = "暂无已注册普通成员，创建后仅管理员可见，后续可随时点右侧权限图标授权。",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = HearthMuted
-                                            )
-                                        } else {
-                                            nonAdminMembers.forEach { member ->
-                                                val checked = roomSelectedMemberIds.contains(member.id)
-                                                Row(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .clip(RoundedCornerShape(10.dp))
-                                                        .clickable {
-                                                            roomSelectedMemberIds = if (checked) {
-                                                                roomSelectedMemberIds - member.id
-                                                            } else {
-                                                                roomSelectedMemberIds + member.id
-                                                            }
-                                                        }
-                                                        .padding(vertical = 2.dp),
-                                                    verticalAlignment = Alignment.CenterVertically
-                                                ) {
-                                                    Checkbox(
-                                                        checked = checked,
-                                                        onCheckedChange = { isChecked ->
-                                                            roomSelectedMemberIds = if (isChecked) {
-                                                                roomSelectedMemberIds + member.id
-                                                            } else {
-                                                                roomSelectedMemberIds - member.id
-                                                            }
-                                                        }
-                                                    )
-                                                    Column(modifier = Modifier.weight(1f)) {
-                                                        Text(
-                                                            text = member.displayName,
-                                                            style = MaterialTheme.typography.bodyMedium,
-                                                            fontWeight = FontWeight.Medium,
-                                                            color = HearthInk
-                                                        )
-                                                        if (member.phone.isNotBlank()) {
-                                                            Text(
-                                                                text = member.phone,
-                                                                style = MaterialTheme.typography.labelSmall,
-                                                                color = HearthMuted
-                                                            )
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        Button(
-                            onClick = {
-                                val cleanName = roomNameInput.trim()
-                                if (cleanName.isNotBlank()) {
-                                    onCreateRoom(
-                                        cleanName,
-                                        roomDescInput.trim(),
-                                        roomVisibleToAll,
-                                        if (roomVisibleToAll) emptyList() else roomSelectedMemberIds.toList()
-                                    )
-                                    roomNameInput = ""
-                                    roomDescInput = ""
-                                    roomVisibleToAll = true
-                                    roomSelectedMemberIds = emptySet()
-                                }
-                            },
-                            enabled = !state.loading && roomNameInput.trim().isNotBlank(),
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(50.dp)
-                        ) {
-                            Icon(Icons.Default.Forum, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("创建频道并保存可见权限", fontWeight = FontWeight.SemiBold)
-                        }
-
                         if (state.rooms.isNotEmpty()) {
                             HorizontalDivider(color = HearthBorder)
-                            Text(
-                                text = "已配置频道（${state.rooms.size}）",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold
-                            )
                             Column {
                                 state.rooms.forEachIndexed { idx, room ->
                                     val memberNamesMap = state.members.associateBy { it.id }
                                     val visibilityDesc = when {
-                                        room.isPublic -> "默认公屏 · 全体家庭成员可见"
                                         room.visibleToAll -> "全部家庭成员可见"
                                         room.visibleMemberIds.isEmpty() -> "仅管理员可见"
                                         else -> {
@@ -1768,55 +1820,59 @@ private fun AdminConsoleScreen(
                                     ) {
                                         Column(
                                             modifier = Modifier.weight(1f),
-                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                            verticalArrangement = Arrangement.spacedBy(3.dp)
                                         ) {
-                                            Text(
-                                                text = room.name,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = HearthInk
-                                            )
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Text(
+                                                    text = room.name,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = HearthInk
+                                                )
+                                                Surface(
+                                                    shape = RoundedCornerShape(6.dp),
+                                                    color = if (room.aiEnabled) Color(0xFFDCFCE7) else HearthInset
+                                                ) {
+                                                    Text(
+                                                        text = if (room.aiEnabled) "已开启 AI" else "未开启 AI",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = if (room.aiEnabled) Color(0xFF15803D) else HearthMuted,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                    )
+                                                }
+                                            }
                                             if (room.description.isNotBlank()) {
                                                 Text(
                                                     text = room.description,
                                                     style = MaterialTheme.typography.bodySmall,
                                                     color = HearthMuted,
-                                                    maxLines = 1,
+                                                    maxLines = 2,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                             }
                                             Text(
                                                 text = visibilityDesc,
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = if (room.isPublic || room.visibleToAll) Color(0xFF15803D) else HearthAccent
+                                                color = if (room.visibleToAll) Color(0xFF15803D) else HearthAccent
                                             )
                                         }
-                                        if (!room.isPublic) {
-                                            Row {
-                                                IconButton(
-                                                    onClick = {
-                                                        editingRoomVisibility = room
-                                                        editVisibleToAll = room.visibleToAll
-                                                        editSelectedMemberIds = room.visibleMemberIds.toSet()
-                                                    },
-                                                    enabled = !state.loading
-                                                ) {
-                                                    Icon(
-                                                        Icons.Default.Visibility,
-                                                        contentDescription = "编辑可见成员",
-                                                        tint = HearthAccent
-                                                    )
-                                                }
-                                                IconButton(
-                                                    onClick = { deletingRoom = room },
-                                                    enabled = !state.loading
-                                                ) {
-                                                    Icon(
-                                                        Icons.Default.Delete,
-                                                        contentDescription = "删除频道",
-                                                        tint = MaterialTheme.colorScheme.error
-                                                    )
-                                                }
-                                            }
+                                        IconButton(
+                                            onClick = {
+                                                editingRoomConfig = room
+                                                editVisibleToAll = room.visibleToAll
+                                                editSelectedMemberIds = room.visibleMemberIds.toSet()
+                                                editAiEnabled = room.aiEnabled
+                                            },
+                                            enabled = !state.loading
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Tune,
+                                                contentDescription = "配置成员权限与 AI",
+                                                tint = HearthAccent
+                                            )
                                         }
                                     }
                                     if (idx < state.rooms.lastIndex) {
@@ -1962,13 +2018,68 @@ private fun AdminConsoleScreen(
         )
     }
 
-    editingRoomVisibility?.let { targetRoom ->
+    editingRoomConfig?.let { targetRoom ->
         val nonAdminMembers = state.members.filter { !it.isAdmin }
+        val aiBehaviorDesc = when (targetRoom.channelKey) {
+            HearthProtocol.CHANNEL_KEY_HOMEWORK -> "开启后，成员发送孩子作业照片或题目，AI 自动识别并生成通俗易懂的作业辅导"
+            HearthProtocol.CHANNEL_KEY_TABLE -> "开启后，成员发送图片或杂乱文本，AI 自动整理为规范表格并发送到频道"
+            HearthProtocol.CHANNEL_KEY_TASKS -> "开启后，成员发送待办事项或清单截图，AI 自动整理成家庭任务分工"
+            else -> "开启后，该频道新消息与图片将自动调用 AI 助手识别并回复"
+        }
         AlertDialog(
-            onDismissRequest = { editingRoomVisibility = null },
-            title = { Text("设置「${targetRoom.name}」可见成员", fontWeight = FontWeight.Bold) },
+            onDismissRequest = { editingRoomConfig = null },
+            title = { Text("配置「${targetRoom.name}」频道", fontWeight = FontWeight.Bold) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (editAiEnabled) Color(0xFFECFDF5) else HearthInset,
+                        border = BorderStroke(1.dp, if (editAiEnabled) Color(0xFFA7F3D0) else HearthBorder)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "允许该频道调用 AI 模型",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = HearthInk
+                                )
+                                Text(
+                                    text = aiBehaviorDesc,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = HearthMuted
+                                )
+                            }
+                            Switch(
+                                checked = editAiEnabled,
+                                onCheckedChange = { editAiEnabled = it }
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = HearthBorder)
+
+                    Text(
+                        text = "成员可见权限",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = HearthInk
+                    )
+
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
@@ -2050,58 +2161,246 @@ private fun AdminConsoleScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        onUpdateRoomVisibility(
+                        onUpdateRoomConfig(
                             targetRoom.id,
                             editVisibleToAll,
-                            if (editVisibleToAll) emptyList() else editSelectedMemberIds.toList()
+                            if (editVisibleToAll) emptyList() else editSelectedMemberIds.toList(),
+                            editAiEnabled
                         )
-                        editingRoomVisibility = null
+                        editingRoomConfig = null
                     }
-                ) { Text("保存权限") }
+                ) { Text("保存配置") }
             },
             dismissButton = {
-                TextButton(onClick = { editingRoomVisibility = null }) { Text("取消") }
-            }
-        )
-    }
-
-    deletingRoom?.let { targetRoom ->
-        AlertDialog(
-            onDismissRequest = { deletingRoom = null },
-            title = { Text("删除频道「${targetRoom.name}」？", fontWeight = FontWeight.Bold) },
-            text = {
-                Text(
-                    "删除后该频道及其历史消息将从服务端移除，不可恢复。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = HearthMuted
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        onDeleteRoom(targetRoom.id)
-                        deletingRoom = null
-                    }
-                ) { Text("确认删除", color = MaterialTheme.colorScheme.error) }
-            },
-            dismissButton = {
-                TextButton(onClick = { deletingRoom = null }) { Text("取消") }
+                TextButton(onClick = { editingRoomConfig = null }) { Text("取消") }
             }
         )
     }
 }
 
 private const val VOICE_MSG_PREFIX = "__HEARTH_VOICE__:"
+private const val IMAGE_MSG_PREFIX = "__HEARTH_IMAGE__:"
+
+private data class ParsedImagePayload(
+    val mimeType: String,
+    val base64Data: String,
+    val caption: String
+)
+
+private sealed interface MessageSegment {
+    data class TextBlock(val text: String) : MessageSegment
+    data class TableBlock(val headers: List<String>, val rows: List<List<String>>) : MessageSegment
+}
+
+private suspend fun encodeImageUriToBase64(context: Context, uri: Uri): Pair<String, String>? =
+    withContext(Dispatchers.IO) {
+        runCatching {
+            val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: return@withContext null
+            if (rawBytes.isEmpty()) return@withContext null
+            val original = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+                ?: return@withContext null
+            val maxEdge = 1024f
+            val scale = minOf(maxEdge / original.width.coerceAtLeast(1), maxEdge / original.height.coerceAtLeast(1), 1f)
+            val scaled = if (scale < 1f) {
+                Bitmap.createScaledBitmap(
+                    original,
+                    (original.width * scale).toInt().coerceAtLeast(1),
+                    (original.height * scale).toInt().coerceAtLeast(1),
+                    true
+                )
+            } else {
+                original
+            }
+            val out = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, 78, out)
+            if (scaled !== original) {
+                scaled.recycle()
+            }
+            original.recycle()
+            val bytes = out.toByteArray()
+            if (bytes.isEmpty()) return@withContext null
+            "image/jpeg" to Base64.encodeToString(bytes, Base64.NO_WRAP)
+        }.getOrNull()
+    }
+
+private fun decodeBase64Bitmap(base64: String?): Bitmap? {
+    if (base64.isNullOrBlank()) return null
+    return runCatching {
+        val decoded = Base64.decode(base64, Base64.DEFAULT)
+        BitmapFactory.decodeByteArray(decoded, 0, decoded.size)
+    }.getOrNull()
+}
+
+private fun parseImagePayload(text: String): ParsedImagePayload? {
+    if (!text.startsWith(IMAGE_MSG_PREFIX)) return null
+    val rest = text.removePrefix(IMAGE_MSG_PREFIX)
+    val pipeIdx = rest.indexOf('|')
+    val headerPart = if (pipeIdx >= 0) rest.substring(0, pipeIdx) else rest
+    val caption = if (pipeIdx >= 0) rest.substring(pipeIdx + 1).trim() else ""
+    val semiIdx = headerPart.indexOf(';')
+    val mimeType = if (semiIdx >= 0) headerPart.substring(0, semiIdx).ifBlank { "image/jpeg" } else "image/jpeg"
+    val base64Data = if (semiIdx >= 0) headerPart.substring(semiIdx + 1) else headerPart
+    return ParsedImagePayload(
+        mimeType = mimeType,
+        base64Data = base64Data.trim(),
+        caption = caption
+    )
+}
+
+private fun parsePipeCells(line: String): List<String> {
+    return line.trim()
+        .removePrefix("|")
+        .removeSuffix("|")
+        .split("|")
+        .map { it.trim() }
+}
+
+private fun isMarkdownSeparatorLine(line: String): Boolean {
+    val trimmed = line.trim()
+    if (!trimmed.contains("|") || !trimmed.contains("-")) return false
+    val cells = parsePipeCells(trimmed)
+    return cells.isNotEmpty() && cells.all { cell ->
+        cell.isNotEmpty() && cell.all { ch -> ch == '-' || ch == ':' || ch == ' ' }
+    }
+}
+
+private fun splitMessageIntoSegments(text: String): List<MessageSegment> {
+    val lines = text.lines()
+    val segments = mutableListOf<MessageSegment>()
+    val textBuffer = mutableListOf<String>()
+
+    fun flushText() {
+        val joined = textBuffer.joinToString("\n").trim()
+        if (joined.isNotEmpty()) {
+            segments += MessageSegment.TextBlock(joined)
+        }
+        textBuffer.clear()
+    }
+
+    var i = 0
+    while (i < lines.size) {
+        val line = lines[i]
+        val nextLine = lines.getOrNull(i + 1)
+        if (line.trim().contains("|") && nextLine != null && isMarkdownSeparatorLine(nextLine)) {
+            val headers = parsePipeCells(line)
+            if (headers.size >= 2) {
+                flushText()
+                val rows = mutableListOf<List<String>>()
+                i += 2
+                while (i < lines.size && lines[i].trim().startsWith("|") && lines[i].trim().contains("|")) {
+                    val rowCells = parsePipeCells(lines[i])
+                    if (rowCells.isNotEmpty()) {
+                        val normalizedRow = List(headers.size) { colIdx ->
+                            rowCells.getOrNull(colIdx).orEmpty()
+                        }
+                        rows += normalizedRow
+                    }
+                    i += 1
+                }
+                segments += MessageSegment.TableBlock(headers = headers, rows = rows)
+                continue
+            }
+        }
+        textBuffer += line
+        i += 1
+    }
+    flushText()
+    return if (segments.isEmpty()) listOf(MessageSegment.TextBlock(text)) else segments
+}
+
+@Composable
+private fun MarkdownTableBlock(
+    headers: List<String>,
+    rows: List<List<String>>,
+    isMine: Boolean
+) {
+    val borderColor = if (isMine) Color.White.copy(alpha = 0.28f) else HearthBorder
+    val headerBg = if (isMine) Color.White.copy(alpha = 0.16f) else Color(0xFFF1F5F9)
+    val rowBg = if (isMine) Color.White.copy(alpha = 0.06f) else Color.White
+    val textColor = if (isMine) Color.White else HearthInk
+
+    Column(
+        modifier = Modifier
+            .horizontalScroll(rememberScrollState())
+            .clip(RoundedCornerShape(10.dp))
+            .border(1.dp, borderColor, RoundedCornerShape(10.dp))
+    ) {
+        Row(modifier = Modifier.background(headerBg)) {
+            headers.forEachIndexed { idx, header ->
+                Text(
+                    text = header.ifBlank { "-" },
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = textColor,
+                    modifier = Modifier
+                        .widthIn(min = 76.dp, max = 140.dp)
+                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                )
+                if (idx < headers.lastIndex) {
+                    Box(
+                        modifier = Modifier
+                            .width(1.dp)
+                            .height(30.dp)
+                            .background(borderColor)
+                    )
+                }
+            }
+        }
+        rows.forEach { row ->
+            HorizontalDivider(color = borderColor)
+            Row(modifier = Modifier.background(rowBg)) {
+                row.forEachIndexed { idx, cell ->
+                    Text(
+                        text = cell.ifBlank { "-" },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = textColor,
+                        modifier = Modifier
+                            .widthIn(min = 76.dp, max = 140.dp)
+                            .padding(horizontal = 10.dp, vertical = 7.dp)
+                    )
+                    if (idx < row.lastIndex) {
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .height(28.dp)
+                                .background(borderColor)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
 
 @Composable
 private fun MessageBubble(
     message: DecryptedMessage,
     isMine: Boolean,
     isPlayingVoice: Boolean = false,
-    onToggleVoice: (String) -> Unit = {}
+    onToggleVoice: (String) -> Unit = {},
+    onPreviewImage: (Bitmap) -> Unit = {}
 ) {
     val timeFormat = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+    val isAiMessage = !isMine && (
+        message.senderId == HearthProtocol.AI_SENDER_ID ||
+            message.senderRole == HearthProtocol.AI_SENDER_ROLE
+        )
     val isVoice = !message.decryptFailed && message.text.startsWith(VOICE_MSG_PREFIX)
+    val imagePayload = remember(message.text, message.decryptFailed) {
+        if (!message.decryptFailed) parseImagePayload(message.text) else null
+    }
+    val imageBitmap = remember(imagePayload?.base64Data) {
+        decodeBase64Bitmap(imagePayload?.base64Data)
+    }
+    val textSegments = remember(message.text, isVoice, imagePayload, message.decryptFailed) {
+        if (!message.decryptFailed && !isVoice && imagePayload == null) {
+            splitMessageIntoSegments(message.text)
+        } else {
+            emptyList()
+        }
+    }
+
     val voicePayload = if (isVoice) message.text.removePrefix(VOICE_MSG_PREFIX) else ""
     val voiceSeconds = if (isVoice) {
         voicePayload.substringBefore(":").toIntOrNull()?.coerceAtLeast(1) ?: 1
@@ -2118,30 +2417,39 @@ private fun MessageBubble(
                 modifier = Modifier
                     .size(34.dp)
                     .clip(RoundedCornerShape(11.dp))
-                    .background(HearthAccentSoft),
+                    .background(if (isAiMessage) Color(0xFFD1FAE5) else HearthAccentSoft),
                 contentAlignment = Alignment.Center
             ) {
-                Text(
-                    text = message.senderName.take(1),
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = HearthAccent
-                )
+                if (isAiMessage) {
+                    Icon(
+                        imageVector = Icons.Default.AutoAwesome,
+                        contentDescription = "AI 助手",
+                        tint = Color(0xFF0F6E63),
+                        modifier = Modifier.size(18.dp)
+                    )
+                } else {
+                    Text(
+                        text = message.senderName.take(1),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = HearthAccent
+                    )
+                }
             }
             Spacer(modifier = Modifier.width(8.dp))
         }
 
         Column(horizontalAlignment = if (isMine) Alignment.End else Alignment.Start) {
             val timeText = timeFormat.format(Date(message.createdAt))
-            val senderLabel = if (message.senderRole == "管理员") {
-                "${message.senderName} · 管理员 · $timeText"
-            } else {
-                "${message.senderName} · $timeText"
+            val senderLabel = when {
+                isAiMessage -> "${message.senderName} · 自动识别回复 · $timeText"
+                message.senderRole == "管理员" -> "${message.senderName} · 管理员 · $timeText"
+                else -> "${message.senderName} · $timeText"
             }
             Text(
                 text = senderLabel,
                 style = MaterialTheme.typography.labelSmall,
-                color = HearthMuted
+                color = if (isAiMessage) Color(0xFF0F6E63) else HearthMuted
             )
             Spacer(modifier = Modifier.height(4.dp))
             Surface(
@@ -2153,45 +2461,112 @@ private fun MessageBubble(
                 color = when {
                     message.decryptFailed -> MaterialTheme.colorScheme.errorContainer
                     isMine -> HearthAccent
+                    isAiMessage -> Color(0xFFF0FDF9)
                     else -> HearthSurface
                 },
-                border = if (!isMine && !message.decryptFailed) {
-                    BorderStroke(1.dp, HearthBorder)
-                } else null,
+                border = when {
+                    isAiMessage && !message.decryptFailed -> BorderStroke(1.dp, Color(0xFFA7F3D0))
+                    !isMine && !message.decryptFailed -> BorderStroke(1.dp, HearthBorder)
+                    else -> null
+                },
                 modifier = Modifier
-                    .widthIn(max = 285.dp)
+                    .widthIn(max = 310.dp)
                     .let { base ->
                         if (isVoice) base.clickable { onToggleVoice(voiceBase64) } else base
                     }
             ) {
-                if (isVoice) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 15.dp, vertical = 11.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (isPlayingVoice) Icons.Default.Stop else Icons.Default.PlayArrow,
-                            contentDescription = if (isPlayingVoice) "停止播放" else "播放语音",
-                            tint = if (isMine) Color.White else HearthAccent,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Text(
-                            text = if (isPlayingVoice) "正在播放 ${voiceSeconds}″" else "语音消息 ${voiceSeconds}″",
-                            color = if (isMine) Color.White else HearthInk,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Medium
-                        )
+                when {
+                    isVoice -> {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 15.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isPlayingVoice) Icons.Default.Stop else Icons.Default.PlayArrow,
+                                contentDescription = if (isPlayingVoice) "停止播放" else "播放语音",
+                                tint = if (isMine) Color.White else HearthAccent,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                text = if (isPlayingVoice) "正在播放 ${voiceSeconds}″" else "语音消息 ${voiceSeconds}″",
+                                color = if (isMine) Color.White else HearthInk,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
                     }
-                } else {
-                    Text(
-                        text = message.text,
-                        modifier = Modifier.padding(horizontal = 15.dp, vertical = 11.dp),
-                        color = if (isMine && !message.decryptFailed) Color.White else HearthInk,
-                        style = MaterialTheme.typography.bodyMedium
-                    )
+
+                    imagePayload != null -> {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (imageBitmap != null) {
+                                Image(
+                                    bitmap = imageBitmap.asImageBitmap(),
+                                    contentDescription = "图片消息",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 120.dp, max = 220.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable { onPreviewImage(imageBitmap) }
+                                )
+                            } else {
+                                Text(
+                                    text = "[图片消息无法解码]",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (isMine) Color.White.copy(alpha = 0.85f) else HearthMuted
+                                )
+                            }
+                            if (imagePayload.caption.isNotBlank()) {
+                                Text(
+                                    text = imagePayload.caption,
+                                    color = if (isMine) Color.White else HearthInk,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.padding(horizontal = 4.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    else -> {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 15.dp, vertical = 11.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (textSegments.isEmpty()) {
+                                Text(
+                                    text = message.text,
+                                    color = if (isMine && !message.decryptFailed) Color.White else HearthInk,
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            } else {
+                                textSegments.forEach { segment ->
+                                    when (segment) {
+                                        is MessageSegment.TextBlock -> {
+                                            Text(
+                                                text = segment.text,
+                                                color = if (isMine && !message.decryptFailed) Color.White else HearthInk,
+                                                style = MaterialTheme.typography.bodyMedium
+                                            )
+                                        }
+                                        is MessageSegment.TableBlock -> {
+                                            MarkdownTableBlock(
+                                                headers = segment.headers,
+                                                rows = segment.rows,
+                                                isMine = isMine
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 }
+

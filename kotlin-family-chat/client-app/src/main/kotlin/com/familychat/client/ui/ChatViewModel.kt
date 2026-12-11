@@ -656,7 +656,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             val loadedRooms = roomsResult.getOrDefault(current.rooms)
             val resolvedRoom = current.activeRoom?.let { active ->
                 loadedRooms.firstOrNull { it.id == active.id }
-            } ?: loadedRooms.firstOrNull { it.isPublic } ?: loadedRooms.firstOrNull()
+            } ?: loadedRooms.firstOrNull { it.id == HearthProtocol.ROOM_ID_FAMILY }
+                ?: loadedRooms.firstOrNull()
 
             _uiState.update {
                 if (it.serverUrl != expectedServerUrl || it.token != expectedToken) it
@@ -753,7 +754,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                     } else {
                                         current.rooms + frame.room
                                     }
-                                    val nextActive = current.activeRoom ?: nextRooms.firstOrNull { it.isPublic } ?: frame.room
+                                    val nextActive = current.activeRoom
+                                        ?: nextRooms.firstOrNull { it.id == HearthProtocol.ROOM_ID_FAMILY }
+                                        ?: frame.room
                                     shouldLoadCreated = current.activeRoom == null && nextActive.id == frame.room.id
                                     current.copy(rooms = nextRooms, activeRoom = nextActive)
                                 }
@@ -780,7 +783,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                     val nextRooms = current.rooms.filterNot { it.id == frame.roomId }
                                     val removedActive = current.activeRoom?.id == frame.roomId
                                     val nextActive = if (removedActive) {
-                                        nextRooms.firstOrNull { it.isPublic } ?: nextRooms.firstOrNull()
+                                        nextRooms.firstOrNull { it.id == HearthProtocol.ROOM_ID_FAMILY }
+                                            ?: nextRooms.firstOrNull()
                                     } else current.activeRoom
                                     if (removedActive) fallbackRoom = nextActive
                                     current.copy(
@@ -868,103 +872,34 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(route = ClientRoute.ROOMS) }
     }
 
-    fun createRoom(
-        name: String,
-        description: String,
-        visibleToAll: Boolean = true,
-        visibleMemberIds: List<String> = emptyList()
-    ) {
-        val state = _uiState.value
-        if (state.currentUser?.isAdmin != true) {
-            _uiState.update { it.copy(error = "仅管理员可创建家庭频道") }
-            return
-        }
-        viewModelScope.launch {
-            _uiState.update { it.copy(loading = true, error = null) }
-            apiClient.createRoom(
-                baseUrl = state.serverUrl,
-                token = state.token,
-                name = name,
-                description = description,
-                visibleToAll = visibleToAll,
-                visibleMemberIds = visibleMemberIds
-            )
-                .onSuccess { created ->
-                    _uiState.update { current ->
-                        val nextRooms = if (current.rooms.any { it.id == created.id }) {
-                            current.rooms
-                        } else {
-                            current.rooms + created
-                        }
-                        current.copy(
-                            loading = false,
-                            rooms = nextRooms,
-                            activeRoom = current.activeRoom ?: created,
-                            notice = "已创建频道「${created.name}」"
-                        )
-                    }
-                }
-                .onFailure { err ->
-                    _uiState.update { it.copy(loading = false, error = err.message) }
-                }
-        }
-    }
-
-    fun updateRoomVisibility(
+    fun updateRoomConfig(
         roomId: String,
         visibleToAll: Boolean,
-        visibleMemberIds: List<String>
+        visibleMemberIds: List<String>,
+        aiEnabled: Boolean
     ) {
         val state = _uiState.value
         if (state.currentUser?.isAdmin != true) return
         viewModelScope.launch {
             _uiState.update { it.copy(loading = true, error = null) }
-            apiClient.updateRoomVisibility(
+            apiClient.updateRoomConfig(
                 baseUrl = state.serverUrl,
                 token = state.token,
                 roomId = roomId,
                 visibleToAll = visibleToAll,
-                visibleMemberIds = visibleMemberIds
+                visibleMemberIds = visibleMemberIds,
+                aiEnabled = aiEnabled
             ).onSuccess { updated ->
                 _uiState.update { current ->
                     current.copy(
                         loading = false,
                         rooms = current.rooms.map { if (it.id == updated.id) updated else it },
                         activeRoom = if (current.activeRoom?.id == updated.id) updated else current.activeRoom,
-                        notice = "已更新「${updated.name}」的可见成员"
+                        notice = "已更新「${updated.name}」的成员权限与 AI 设置"
                     )
                 }
             }.onFailure { err ->
-                _uiState.update { it.copy(loading = false, error = err.message ?: "更新频道权限失败") }
-            }
-        }
-    }
-
-    fun deleteRoom(roomId: String) {
-        val state = _uiState.value
-        if (state.currentUser?.isAdmin != true) return
-        viewModelScope.launch {
-            _uiState.update { it.copy(loading = true, error = null) }
-            apiClient.deleteRoom(state.serverUrl, state.token, roomId).onSuccess {
-                var fallbackRoom: RoomDto? = null
-                _uiState.update { current ->
-                    val nextRooms = current.rooms.filterNot { it.id == roomId }
-                    val removedActive = current.activeRoom?.id == roomId
-                    val nextActive = if (removedActive) {
-                        nextRooms.firstOrNull { it.isPublic } ?: nextRooms.firstOrNull()
-                    } else current.activeRoom
-                    if (removedActive) fallbackRoom = nextActive
-                    current.copy(
-                        loading = false,
-                        rooms = nextRooms,
-                        activeRoom = nextActive,
-                        messages = if (removedActive) emptyList() else current.messages,
-                        notice = "已删除该频道"
-                    )
-                }
-                fallbackRoom?.let { selectRoom(it) }
-            }.onFailure { err ->
-                _uiState.update { it.copy(loading = false, error = err.message ?: "删除频道失败") }
+                _uiState.update { it.copy(loading = false, error = err.message ?: "更新频道设置失败") }
             }
         }
     }
@@ -974,11 +909,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         sendMessage("__HEARTH_VOICE__:$safeDuration:$base64Audio")
     }
 
+    fun sendImageMessage(base64Image: String, mimeType: String = "image/jpeg", caption: String = "") {
+        val cleanB64 = base64Image.trim()
+        if (cleanB64.isBlank()) return
+        val cleanMime = mimeType.trim().ifBlank { "image/jpeg" }
+        val cleanCaption = caption.trim()
+        sendMessage("__HEARTH_IMAGE__:$cleanMime;$cleanB64|$cleanCaption")
+    }
+
     fun sendMessage(plaintext: String) {
         val trimmed = plaintext.trim()
         val currentState = _uiState.value
         val room = currentState.activeRoom
-            ?: currentState.rooms.firstOrNull { it.isPublic }
+            ?: currentState.rooms.firstOrNull { it.id == HearthProtocol.ROOM_ID_FAMILY }
             ?: currentState.rooms.firstOrNull()
             ?: return
         if (!currentState.wsConnected) {

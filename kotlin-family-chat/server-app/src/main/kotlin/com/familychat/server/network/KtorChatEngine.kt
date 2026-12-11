@@ -15,7 +15,7 @@ import com.familychat.shared.AdminToggleLockRequest
 import com.familychat.shared.AuthResponse
 import com.familychat.shared.AuthorizedPhoneDto
 import com.familychat.shared.ChangePinRequest
-import com.familychat.shared.CreateRoomRequest
+import com.familychat.shared.CryptoBox
 import com.familychat.shared.ErrorResponse
 import com.familychat.shared.HearthProtocol
 import com.familychat.shared.LoginRequest
@@ -24,6 +24,7 @@ import com.familychat.shared.MessageDto
 import com.familychat.shared.PasscodeAuthRequest
 import com.familychat.shared.RoomDto
 import com.familychat.shared.ServerInfoDto
+import com.familychat.shared.UpdateRoomConfigRequest
 import com.familychat.shared.UpdateRoomVisibilityRequest
 import com.familychat.shared.WsClientFrame
 import com.familychat.shared.WsServerFrame
@@ -55,9 +56,13 @@ import io.ktor.websocket.DefaultWebSocketSession
 import io.ktor.websocket.Frame
 import io.ktor.websocket.close
 import io.ktor.websocket.readText
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.SerializationException
@@ -99,7 +104,8 @@ private class AuthRateLimiter(
 class KtorChatEngine(
     private val db: ServerDatabase,
     private val onRegistrationLockChanged: (Boolean) -> Unit = {},
-    private val onSyncMemberToManager: suspend (action: String, memberPhone: String, memberPasscode: String) -> Result<Unit> = { _, _, _ -> Result.success(Unit) }
+    private val onSyncMemberToManager: suspend (action: String, memberPhone: String, memberPasscode: String) -> Result<Unit> = { _, _, _ -> Result.success(Unit) },
+    private val onProcessChannelAi: suspend (channelKey: String, channelName: String, captionOrText: String, imageBase64: String?) -> String? = { _, _, _, _ -> null }
 ) {
     private val json = Json {
         ignoreUnknownKeys = true
@@ -108,6 +114,7 @@ class KtorChatEngine(
     }
 
     private var engine: EmbeddedServer<NettyApplicationEngine, NettyApplicationEngine.Configuration>? = null
+    private val aiScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val connections = ConcurrentHashMap<String, MutableSet<DefaultWebSocketSession>>()
     private val broadcastMutex = Mutex()
     private val authRateLimiter = AuthRateLimiter()
@@ -126,18 +133,90 @@ class KtorChatEngine(
         if (configDao.getValue(KEY_FAMILY_CIPHER_KEY).isNullOrBlank()) {
             configDao.setValue(ServerConfigEntity(KEY_FAMILY_CIPHER_KEY, AuthSecurity.generateFamilyCipherKey()))
         }
-        if (db.roomDao().findById(PUBLIC_ROOM_ID) == null) {
-            db.roomDao().insert(
-                RoomEntity(
-                    id = PUBLIC_ROOM_ID,
-                    name = "家庭公屏",
-                    description = "全体家庭成员公屏聊天",
-                    createdAt = 1L,
-                    isPublic = true,
-                    visibleToAll = true,
-                    visibleMemberIdsCsv = ""
-                )
+
+        // Migrate to fixed 5 channels and remove legacy public-square or custom channels
+        val roomDao = db.roomDao()
+        val existingRooms = roomDao.getAll()
+        existingRooms.forEach { existing ->
+            if (existing.id !in HearthProtocol.FIXED_ROOM_IDS) {
+                roomDao.deleteById(existing.id)
+            }
+        }
+
+        val fixedDefaults = listOf(
+            RoomEntity(
+                id = HearthProtocol.ROOM_ID_FAMILY,
+                name = "家庭",
+                description = "家庭日常沟通交流，默认全体成员可见",
+                createdAt = 1L,
+                isPublic = false,
+                visibleToAll = true,
+                visibleMemberIdsCsv = "",
+                channelKey = HearthProtocol.CHANNEL_KEY_FAMILY,
+                aiEnabled = false
+            ),
+            RoomEntity(
+                id = HearthProtocol.ROOM_ID_HOMEWORK,
+                name = "作业",
+                description = "发送孩子作业题目或拍照，开启 AI 后自动生成通俗辅导",
+                createdAt = 2L,
+                isPublic = false,
+                visibleToAll = true,
+                visibleMemberIdsCsv = "",
+                channelKey = HearthProtocol.CHANNEL_KEY_HOMEWORK,
+                aiEnabled = true
+            ),
+            RoomEntity(
+                id = HearthProtocol.ROOM_ID_TABLE,
+                name = "表格",
+                description = "发送图片或杂乱文本，开启 AI 后自动整理成规范表格",
+                createdAt = 3L,
+                isPublic = false,
+                visibleToAll = true,
+                visibleMemberIdsCsv = "",
+                channelKey = HearthProtocol.CHANNEL_KEY_TABLE,
+                aiEnabled = true
+            ),
+            RoomEntity(
+                id = HearthProtocol.ROOM_ID_TASKS,
+                name = "任务",
+                description = "家庭待办分工与事项提醒",
+                createdAt = 4L,
+                isPublic = false,
+                visibleToAll = true,
+                visibleMemberIdsCsv = "",
+                channelKey = HearthProtocol.CHANNEL_KEY_TASKS,
+                aiEnabled = false
+            ),
+            RoomEntity(
+                id = HearthProtocol.ROOM_ID_PRIVATE,
+                name = "私密",
+                description = "私密交流频道，可在授权管理中指定可见成员",
+                createdAt = 5L,
+                isPublic = false,
+                visibleToAll = false,
+                visibleMemberIdsCsv = "",
+                channelKey = HearthProtocol.CHANNEL_KEY_PRIVATE,
+                aiEnabled = false
             )
+        )
+
+        fixedDefaults.forEach { fixed ->
+            val current = roomDao.findById(fixed.id)
+            if (current == null) {
+                roomDao.insert(fixed)
+            } else if (current.channelKey != fixed.channelKey || current.isPublic) {
+                roomDao.deleteById(current.id)
+                roomDao.insert(
+                    current.copy(
+                        name = fixed.name,
+                        description = fixed.description,
+                        createdAt = fixed.createdAt,
+                        isPublic = false,
+                        channelKey = fixed.channelKey
+                    )
+                )
+            }
         }
     }
 
@@ -554,26 +633,32 @@ class KtorChatEngine(
 
                 post("/api/v1/rooms") {
                     authenticateAdmin(call) ?: return@post
-                    val req = call.receive<CreateRoomRequest>()
-                    val cleanName = req.name.trim()
-                    if (cleanName.isEmpty()) {
-                        call.respond(HttpStatusCode.BadRequest, ErrorResponse("频道名称不能为空"))
+                    call.respond(
+                        HttpStatusCode.Forbidden,
+                        ErrorResponse("系统已固定为五个专用频道（家庭、作业、表格、私密、任务），不支持新建频道")
+                    )
+                }
+
+                post("/api/v1/admin/rooms/{roomId}/config") {
+                    authenticateAdmin(call) ?: return@post
+                    val roomId = call.parameters["roomId"] ?: ""
+                    val existing = db.roomDao().findById(roomId)
+                    if (existing == null) {
+                        call.respond(HttpStatusCode.NotFound, ErrorResponse("频道不存在"))
                         return@post
                     }
+                    val req = call.receive<UpdateRoomConfigRequest>()
                     val allowedIds = req.visibleMemberIds.map { it.trim() }.filter { it.isNotBlank() }.distinct()
-                    val room = RoomEntity(
-                        id = UUID.randomUUID().toString(),
-                        name = cleanName,
-                        description = req.description.trim(),
-                        createdAt = System.currentTimeMillis(),
-                        isPublic = false,
+                    val csv = if (req.visibleToAll) "" else allowedIds.joinToString(",")
+                    db.roomDao().updateConfig(roomId, req.visibleToAll, csv, req.aiEnabled)
+                    val updated = db.roomDao().findById(roomId) ?: existing.copy(
                         visibleToAll = req.visibleToAll,
-                        visibleMemberIdsCsv = if (req.visibleToAll) "" else allowedIds.joinToString(",")
+                        visibleMemberIdsCsv = csv,
+                        aiEnabled = req.aiEnabled
                     )
-                    db.roomDao().insert(room)
-                    val dto = room.toDto()
-                    broadcastRoomUpdate(room, WsServerFrame.RoomCreated(dto), notifyInaccessibleRemoved = false)
-                    call.respond(HttpStatusCode.Created, dto)
+                    val dto = updated.toDto(db.messageDao().getLastByRoom(roomId))
+                    broadcastRoomUpdate(updated, WsServerFrame.RoomUpdated(dto), notifyInaccessibleRemoved = true)
+                    call.respond(dto)
                 }
 
                 post("/api/v1/admin/rooms/{roomId}/visibility") {
@@ -582,10 +667,6 @@ class KtorChatEngine(
                     val existing = db.roomDao().findById(roomId)
                     if (existing == null) {
                         call.respond(HttpStatusCode.NotFound, ErrorResponse("频道不存在"))
-                        return@post
-                    }
-                    if (existing.isPublic) {
-                        call.respond(HttpStatusCode.BadRequest, ErrorResponse("家庭公屏默认全员可见，无需单独限制"))
                         return@post
                     }
                     val req = call.receive<UpdateRoomVisibilityRequest>()
@@ -603,19 +684,10 @@ class KtorChatEngine(
 
                 delete("/api/v1/admin/rooms/{roomId}") {
                     authenticateAdmin(call) ?: return@delete
-                    val roomId = call.parameters["roomId"] ?: ""
-                    val existing = db.roomDao().findById(roomId)
-                    if (existing == null) {
-                        call.respond(HttpStatusCode.NotFound, ErrorResponse("频道不存在"))
-                        return@delete
-                    }
-                    if (existing.isPublic) {
-                        call.respond(HttpStatusCode.BadRequest, ErrorResponse("默认家庭公屏不可删除"))
-                        return@delete
-                    }
-                    db.roomDao().deleteById(roomId)
-                    broadcastFrame(WsServerFrame.RoomRemoved(roomId))
-                    call.respond(mapOf("ok" to "true"))
+                    call.respond(
+                        HttpStatusCode.Forbidden,
+                        ErrorResponse("固定频道不可删除，可在权限设置中调整可见成员")
+                    )
                 }
 
                 get("/api/v1/rooms/{roomId}/messages") {
@@ -1002,7 +1074,69 @@ class KtorChatEngine(
                 )
                 db.messageDao().insert(entity)
                 broadcastMessageToRoom(room, WsServerFrame.NewMessage(entity.toDto()))
+
+                if (room.aiEnabled && sender.id != HearthProtocol.AI_SENDER_ID) {
+                    aiScope.launch {
+                        processAutomatedChannelAiReply(room, frame.ciphertext, frame.iv)
+                    }
+                }
             }
+        }
+    }
+
+    private suspend fun processAutomatedChannelAiReply(
+        room: RoomEntity,
+        ciphertext: String,
+        iv: String
+    ) {
+        runCatching {
+            val cipherKey = db.configDao().getValue(KEY_FAMILY_CIPHER_KEY).orEmpty()
+            val familyId = db.configDao().getValue(KEY_FAMILY_ID).orEmpty()
+            if (cipherKey.isBlank()) return
+            val key = CryptoBox.deriveKey(cipherKey, familyId)
+            val plaintext = CryptoBox.decrypt(ciphertext, iv, key).getOrNull()
+                ?: if (familyId.isNotBlank()) CryptoBox.decrypt(ciphertext, iv, CryptoBox.deriveLegacyKey(cipherKey)).getOrNull() else null
+            if (plaintext.isNullOrBlank()) return
+            if (plaintext.startsWith("__HEARTH_VOICE__:")) return
+
+            var captionOrText = plaintext
+            var imageBase64: String? = null
+            if (plaintext.startsWith(IMAGE_MSG_PREFIX)) {
+                val rest = plaintext.removePrefix(IMAGE_MSG_PREFIX)
+                val pipeIdx = rest.indexOf('|')
+                val mediaPart = if (pipeIdx >= 0) rest.substring(0, pipeIdx) else rest
+                captionOrText = if (pipeIdx >= 0) rest.substring(pipeIdx + 1).trim() else ""
+                imageBase64 = mediaPart.substringAfter(';', mediaPart).trim().takeIf { it.isNotBlank() }
+            }
+
+            val channelKey = room.channelKey.ifBlank {
+                when (room.id) {
+                    HearthProtocol.ROOM_ID_HOMEWORK -> HearthProtocol.CHANNEL_KEY_HOMEWORK
+                    HearthProtocol.ROOM_ID_TABLE -> HearthProtocol.CHANNEL_KEY_TABLE
+                    HearthProtocol.ROOM_ID_TASKS -> HearthProtocol.CHANNEL_KEY_TASKS
+                    HearthProtocol.ROOM_ID_PRIVATE -> HearthProtocol.CHANNEL_KEY_PRIVATE
+                    else -> HearthProtocol.CHANNEL_KEY_FAMILY
+                }
+            }
+            val aiReply = onProcessChannelAi(channelKey, room.name, captionOrText, imageBase64)
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: return
+
+            val encrypted = CryptoBox.encrypt(aiReply, key)
+            val aiEntity = MessageEntity(
+                id = UUID.randomUUID().toString(),
+                roomId = room.id,
+                senderId = HearthProtocol.AI_SENDER_ID,
+                senderName = HearthProtocol.AI_SENDER_NAME,
+                senderRole = HearthProtocol.AI_SENDER_ROLE,
+                ciphertext = encrypted.ciphertext,
+                iv = encrypted.iv,
+                createdAt = System.currentTimeMillis()
+            )
+            db.messageDao().insert(aiEntity)
+            val latestRoom = db.roomDao().findById(room.id) ?: room
+            broadcastMessageToRoom(latestRoom, WsServerFrame.NewMessage(aiEntity.toDto()))
         }
     }
 
@@ -1018,7 +1152,7 @@ class KtorChatEngine(
     }
 
     private suspend fun canMemberAccessRoom(member: MemberEntity, room: RoomEntity): Boolean {
-        if (room.isPublic || room.visibleToAll || isMemberAdmin(member)) return true
+        if (room.visibleToAll || isMemberAdmin(member)) return true
         return member.id in parseMemberIdsCsv(room.visibleMemberIdsCsv)
     }
 
@@ -1031,7 +1165,9 @@ class KtorChatEngine(
         lastMessageAt = lastMessage?.createdAt,
         isPublic = isPublic,
         visibleToAll = visibleToAll,
-        visibleMemberIds = parseMemberIdsCsv(visibleMemberIdsCsv)
+        visibleMemberIds = parseMemberIdsCsv(visibleMemberIdsCsv),
+        channelKey = channelKey,
+        aiEnabled = aiEnabled
     )
 
     private suspend fun broadcastPresence() {
@@ -1041,7 +1177,7 @@ class KtorChatEngine(
     }
 
     private suspend fun broadcastMessageToRoom(room: RoomEntity, frame: WsServerFrame) {
-        if (room.isPublic || room.visibleToAll) {
+        if (room.visibleToAll) {
             broadcastFrame(frame)
             return
         }
@@ -1075,7 +1211,7 @@ class KtorChatEngine(
         broadcastMutex.withLock {
             connections.forEach { (memberId, sessions) ->
                 val member = allMembers[memberId] ?: return@forEach
-                val canSee = room.isPublic || room.visibleToAll || isMemberAdmin(member) || memberId in allowedSet
+                val canSee = room.visibleToAll || isMemberAdmin(member) || memberId in allowedSet
                 val payload = if (canSee) visibleEncoded else removedEncoded
                 if (payload != null) {
                     sessions.forEach { session ->
@@ -1135,7 +1271,7 @@ class KtorChatEngine(
     )
 
     companion object {
-        const val PUBLIC_ROOM_ID = "public-square"
+        const val IMAGE_MSG_PREFIX = "__HEARTH_IMAGE__:"
         const val KEY_FAMILY_NAME = "family_name"
         const val KEY_SERVER_SECRET = "server_secret"
         const val KEY_FAMILY_ID = "bound_family_id"

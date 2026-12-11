@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import com.familychat.server.BuildConfig
+import com.familychat.server.ai.OfflineAiEngine
 import com.familychat.server.data.AuthorizedPhoneEntity
 import com.familychat.server.data.MemberEntity
 import com.familychat.server.data.ServerConfigEntity
@@ -65,6 +66,7 @@ class HearthServerService : Service() {
     override fun onCreate() {
         super.onCreate()
         db = ServerDatabase.getInstance(this)
+        val offlineAiEngine = OfflineAiEngine.getInstance(this)
         chatEngine = KtorChatEngine(
             db = db,
             onRegistrationLockChanged = { locked ->
@@ -72,6 +74,9 @@ class HearthServerService : Service() {
             },
             onSyncMemberToManager = { action, memberPhone, memberPasscode ->
                 syncMemberWithManager(action, memberPhone, memberPasscode)
+            },
+            onProcessChannelAi = { channelKey, channelName, captionOrText, imageBase64 ->
+                offlineAiEngine.processChannelMessage(channelKey, channelName, captionOrText, imageBase64)
             }
         )
         tunnelManager = CloudflareTunnelManager(this, serviceScope)

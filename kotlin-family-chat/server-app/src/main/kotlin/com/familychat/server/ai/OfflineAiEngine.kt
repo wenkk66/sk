@@ -1,7 +1,11 @@
 package com.familychat.server.ai
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.Base64
+import com.familychat.shared.HearthProtocol
 import com.google.mediapipe.tasks.genai.llminference.LlmInference
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
@@ -35,10 +39,12 @@ data class FormExtractionResult(
 )
 
 /**
- * Admin-only offline OCR (Google ML Kit Chinese) + local LLM structured form
- * extraction engine. Runs 100% on the host Android server device.
+ * Shared offline OCR (Google ML Kit Chinese) + local LLM inference engine.
+ * Runs 100% on the host Android server device and serves both the Admin AI Center
+ * and automated channel AI replies (homework tutoring, table extraction, etc.).
  */
-class OfflineAiEngine(private val context: Context) {
+class OfflineAiEngine(context: Context) {
+    private val appContext = context.applicationContext
     private val json = Json {
         ignoreUnknownKeys = true
         prettyPrint = true
@@ -69,7 +75,7 @@ class OfflineAiEngine(private val context: Context) {
                     .setMaxTokens(1024)
                     .setPreferredBackend(LlmInference.Backend.CPU)
                     .build()
-                llmInference = LlmInference.createFromOptions(context, options)
+                llmInference = LlmInference.createFromOptions(appContext, options)
                 loadedModelPath = modelFile.absolutePath
             }
         }
@@ -90,17 +96,203 @@ class OfflineAiEngine(private val context: Context) {
 
     suspend fun recognizeImageOffline(imageUri: Uri): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val image = InputImage.fromFilePath(context, imageUri)
-            suspendCancellableCoroutine { cont ->
-                textRecognizer.process(image)
-                    .addOnSuccessListener { visionText ->
-                        cont.resume(visionText.text)
-                    }
-                    .addOnFailureListener { exc ->
-                        cont.resumeWithException(exc)
-                    }
+            val image = InputImage.fromFilePath(appContext, imageUri)
+            processInputImage(image)
+        }
+    }
+
+    suspend fun recognizeBitmapOffline(bitmap: Bitmap): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val image = InputImage.fromBitmap(bitmap, 0)
+            processInputImage(image)
+        }
+    }
+
+    private suspend fun processInputImage(image: InputImage): String {
+        return suspendCancellableCoroutine { cont ->
+            textRecognizer.process(image)
+                .addOnSuccessListener { visionText ->
+                    cont.resume(visionText.text)
+                }
+                .addOnFailureListener { exc ->
+                    cont.resumeWithException(exc)
+                }
+        }
+    }
+
+    suspend fun processChannelMessage(
+        channelKey: String,
+        channelName: String,
+        captionOrText: String,
+        imageBase64: String?
+    ): String? = withContext(Dispatchers.IO) {
+        val cleanText = captionOrText.trim()
+        var ocrText = ""
+        if (!imageBase64.isNullOrBlank()) {
+            val bitmap = runCatching {
+                val bytes = Base64.decode(imageBase64, Base64.NO_WRAP)
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+            }.getOrNull()
+            if (bitmap != null) {
+                ocrText = recognizeBitmapOffline(bitmap).getOrDefault("").trim()
+                runCatching { bitmap.recycle() }
             }
         }
+
+        val combinedSource = buildString {
+            if (ocrText.isNotBlank()) {
+                appendLine("【图片识别文字】")
+                appendLine(ocrText)
+            }
+            if (cleanText.isNotBlank()) {
+                if (isNotEmpty()) appendLine()
+                appendLine("【成员附言/文本】")
+                appendLine(cleanText)
+            }
+        }.trim()
+
+        if (combinedSource.isBlank()) {
+            return@withContext when (channelKey) {
+                HearthProtocol.CHANNEL_KEY_HOMEWORK ->
+                    "已收到作业图片，但未识别到清晰文字。建议重拍清晰一点，或补充打字描述题目内容。"
+                HearthProtocol.CHANNEL_KEY_TABLE ->
+                    "已收到图片，但未识别到可整理的文字或数字内容。您可以发送更清晰的图片或直接粘贴文本让我整理成表格。"
+                else -> null
+            }
+        }
+
+        val activeResponse = synchronized(modelLock) {
+            val activeLlm = llmInference ?: return@synchronized null
+            val prompt = when (channelKey) {
+                HearthProtocol.CHANNEL_KEY_HOMEWORK -> buildString {
+                    appendLine("你是一位耐心的家庭作业辅导老师，请用通俗易懂的语言讲解以下孩子的作业内容。")
+                    appendLine("请分三段输出：1. 题目识别与重点；2. 通俗解题步骤（家长和孩子都能看懂）；3. 知识小贴士与鼓励。")
+                    appendLine("作业内容：")
+                    appendLine(combinedSource.take(1800))
+                }
+                HearthProtocol.CHANNEL_KEY_TABLE -> buildString {
+                    appendLine("你是家庭表格整理助手，请将以下杂乱文本或图片识别文字整理为标准 Markdown 表格（| 列1 | 列2 | ... |）。")
+                    appendLine("自动设计合理表头，并在表格下方简短说明条目数或金额合计。")
+                    appendLine("原始内容：")
+                    appendLine(combinedSource.take(1800))
+                }
+                HearthProtocol.CHANNEL_KEY_TASKS -> buildString {
+                    appendLine("你是家庭任务梳理助手，请把以下内容拆解为清晰的待办任务清单或 Markdown 表格。")
+                    appendLine("内容：")
+                    appendLine(combinedSource.take(1800))
+                }
+                else -> buildString {
+                    appendLine("你是「$channelName」频道的家庭助手，请简明清晰地解答或梳理以下内容：")
+                    appendLine(combinedSource.take(1800))
+                }
+            }
+            runCatching { activeLlm.generateResponse(prompt).trim() }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+        }
+
+        if (activeResponse != null) {
+            return@withContext activeResponse
+        }
+
+        val rawBody = if (ocrText.isNotBlank() && cleanText.isNotBlank()) {
+            "$ocrText\n$cleanText"
+        } else {
+            ocrText.ifBlank { cleanText }
+        }
+
+        return@withContext when (channelKey) {
+            HearthProtocol.CHANNEL_KEY_HOMEWORK -> buildOfflineHomeworkTutoring(rawBody, hasImage = !imageBase64.isNullOrBlank())
+            HearthProtocol.CHANNEL_KEY_TABLE -> buildOfflineMarkdownTable(rawBody)
+            HearthProtocol.CHANNEL_KEY_TASKS -> buildOfflineTaskChecklist(rawBody)
+            else -> buildString {
+                appendLine("【AI 助手整理】")
+                if (ocrText.isNotBlank()) {
+                    appendLine("已识别图片文字：")
+                    appendLine(ocrText)
+                } else {
+                    appendLine("已收到内容：${cleanText.take(240)}")
+                }
+                append("提示：在服务端「离线 AI 整理」下载并加载中文大模型后，可获得更深入的智能推理回复。")
+            }
+        }
+    }
+
+    private fun buildOfflineHomeworkTutoring(content: String, hasImage: Boolean): String {
+        val lines = content.lines().map { it.trim() }.filter { it.isNotBlank() }
+        val preview = lines.take(4).joinToString("\n")
+        val isMath = Regex("[+\\-×÷=＝\\d分百角方程几何应用题]").containsMatchIn(content)
+        val isEnglish = Regex("[a-zA-Z]{3,}").containsMatchIn(content) &&
+            !content.contains("http", ignoreCase = true)
+
+        return buildString {
+            appendLine("【题目识别】")
+            if (hasImage) {
+                appendLine("已从作业照片中识别出以下内容：")
+            }
+            appendLine(preview.ifBlank { content.take(200) })
+            appendLine()
+            appendLine("【通俗易懂的辅导思路】")
+            when {
+                isMath -> {
+                    appendLine("1. 先带孩子圈出题目里的“已知数字”和“最后要算什么”，把文字题变成条件清单。")
+                    appendLine("2. 遇到加减乘除或应用题，可以用生活中的小物件（苹果、零花钱或画线段图）比划一遍数量关系。")
+                    appendLine("3. 算完后让孩子把答案代回原题口算验算一遍，检查单位和小数点是否漏写。")
+                }
+                isEnglish -> {
+                    appendLine("1. 先找句子的核心主语和动词，先看懂“谁在做什么”。")
+                    appendLine("2. 遇到生词不用死记，结合上下文语境猜测意思，再大声朗读 2-3 遍加深语感。")
+                    appendLine("3. 填空或改错时重点看时态（现在/过去/将来）和单复数搭配。")
+                }
+                else -> {
+                    appendLine("1. 先让孩子自己把题目慢读一遍，说出“这道题想让我们回答什么”。")
+                    appendLine("2. 把长题目拆成短句，从题干里画关键词找线索，逐步写出答案。")
+                    appendLine("3. 写完后对照课本例题检查思路是否一致。")
+                }
+            }
+            appendLine()
+            appendLine("【家长小贴士】")
+            append("多鼓励孩子先讲出自己的想法，再针对卡壳的那一步引导；如需更精细的逐题解答，可在服务端手机加载本地大模型。")
+        }
+    }
+
+    private fun buildOfflineMarkdownTable(rawBody: String): String {
+        val rows = heuristicExtract(rawBody, "BILL")
+        val hasAnyAmount = rows.any { it.amountOrValue != "-" }
+        return buildString {
+            appendLine("已为您自动整理为结构化表格：")
+            appendLine()
+            appendLine("| 序号 | 项目内容 | 分类 | 金额/数值 | 日期/对象 | 备注 |")
+            appendLine("| --- | --- | --- | --- | --- | --- |")
+            rows.forEachIndexed { idx, r ->
+                val item = r.item.replace("|", "/")
+                val cat = r.category.replace("|", "/")
+                val valStr = r.amountOrValue.replace("|", "/")
+                val owner = r.dateOrOwner.replace("|", "/")
+                val note = r.notes.replace("|", "/")
+                appendLine("| ${idx + 1} | $item | $cat | $valStr | $owner | $note |")
+            }
+            if (hasAnyAmount) {
+                val total = rows.sumOf { row ->
+                    row.amountOrValue.removePrefix("¥").toDoubleOrNull() ?: 0.0
+                }
+                appendLine()
+                append("共整理 ${rows.size} 条记录，识别金额合计：¥${"%.2f".format(total)}")
+            } else {
+                appendLine()
+                append("共整理 ${rows.size} 条结构化记录。")
+            }
+        }
+    }
+
+    private fun buildOfflineTaskChecklist(rawBody: String): String {
+        val lines = rawBody.lines().map { it.trim() }.filter { it.isNotBlank() }
+        return buildString {
+            appendLine("【家庭任务清单】")
+            lines.forEachIndexed { idx, line ->
+                appendLine("${idx + 1}. [ ] $line")
+            }
+        }.trim()
     }
 
     suspend fun extractStructuredForm(
@@ -216,5 +408,16 @@ class OfflineAiEngine(private val context: Context) {
                 .joinToString(",") { cell -> "\"${cell.replace("\"", "\"\"")}\"" }
         }
         return "$header\n$body"
+    }
+
+    companion object {
+        @Volatile
+        private var INSTANCE: OfflineAiEngine? = null
+
+        fun getInstance(context: Context): OfflineAiEngine {
+            return INSTANCE ?: synchronized(this) {
+                INSTANCE ?: OfflineAiEngine(context.applicationContext).also { INSTANCE = it }
+            }
+        }
     }
 }

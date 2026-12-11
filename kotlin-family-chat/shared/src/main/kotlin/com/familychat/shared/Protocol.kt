@@ -8,6 +8,30 @@ object HearthProtocol {
     const val DEFAULT_MANAGER_URL = "https://v0v0.cc.cd"
     const val PASSCODE_LENGTH = 32
 
+    const val AI_SENDER_ID = "ai-assistant"
+    const val AI_SENDER_NAME = "AI 助手"
+    const val AI_SENDER_ROLE = "AI助手"
+
+    const val ROOM_ID_FAMILY = "channel-family"
+    const val ROOM_ID_HOMEWORK = "channel-homework"
+    const val ROOM_ID_TABLE = "channel-table"
+    const val ROOM_ID_TASKS = "channel-tasks"
+    const val ROOM_ID_PRIVATE = "channel-private"
+
+    const val CHANNEL_KEY_FAMILY = "family"
+    const val CHANNEL_KEY_HOMEWORK = "homework"
+    const val CHANNEL_KEY_TABLE = "table"
+    const val CHANNEL_KEY_TASKS = "tasks"
+    const val CHANNEL_KEY_PRIVATE = "private"
+
+    val FIXED_ROOM_IDS = setOf(
+        ROOM_ID_FAMILY,
+        ROOM_ID_HOMEWORK,
+        ROOM_ID_TABLE,
+        ROOM_ID_TASKS,
+        ROOM_ID_PRIVATE
+    )
+
     fun normalizePhone(raw: String): String = raw.trim().replace(Regex("[\\s-]+"), "")
 
     fun normalizePasscode(raw: String): String = raw.trim()
@@ -134,7 +158,9 @@ data class RoomDto(
     val lastMessageAt: Long? = null,
     val isPublic: Boolean = false,
     val visibleToAll: Boolean = true,
-    val visibleMemberIds: List<String> = emptyList()
+    val visibleMemberIds: List<String> = emptyList(),
+    val channelKey: String = "",
+    val aiEnabled: Boolean = false
 )
 
 @Serializable
@@ -149,6 +175,13 @@ data class CreateRoomRequest(
 data class UpdateRoomVisibilityRequest(
     val visibleToAll: Boolean = true,
     val visibleMemberIds: List<String> = emptyList()
+)
+
+@Serializable
+data class UpdateRoomConfigRequest(
+    val visibleToAll: Boolean = true,
+    val visibleMemberIds: List<String> = emptyList(),
+    val aiEnabled: Boolean = false
 )
 
 @Serializable

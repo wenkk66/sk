@@ -9,7 +9,6 @@ import com.familychat.shared.AuthResponse
 import com.familychat.shared.ChangePinRequest
 import com.familychat.shared.ClientManagerLoginRequest
 import com.familychat.shared.ClientManagerLoginResponse
-import com.familychat.shared.CreateRoomRequest
 import com.familychat.shared.ErrorResponse
 import com.familychat.shared.HearthProtocol
 import com.familychat.shared.LoginRequest
@@ -19,7 +18,7 @@ import com.familychat.shared.PasscodeAuthRequest
 import com.familychat.shared.RoomDto
 import com.familychat.shared.ServerInfoDto
 import com.familychat.shared.TunnelOpsHealthResponse
-import com.familychat.shared.UpdateRoomVisibilityRequest
+import com.familychat.shared.UpdateRoomConfigRequest
 import com.familychat.shared.WsClientFrame
 import com.familychat.shared.WsServerFrame
 import io.ktor.client.HttpClient
@@ -171,58 +170,26 @@ class ChatApiClient {
         ensureSuccess(resp).body()
     }
 
-    suspend fun createRoom(
-        baseUrl: String,
-        token: String,
-        name: String,
-        description: String,
-        visibleToAll: Boolean = true,
-        visibleMemberIds: List<String> = emptyList()
-    ): Result<RoomDto> = runCatching {
-        val resp = client.post("${normalizeUrl(baseUrl)}/api/v1/rooms") {
-            header(HttpHeaders.Authorization, "Bearer $token")
-            contentType(ContentType.Application.Json)
-            setBody(
-                CreateRoomRequest(
-                    name = name,
-                    description = description,
-                    visibleToAll = visibleToAll,
-                    visibleMemberIds = visibleMemberIds
-                )
-            )
-        }
-        ensureSuccess(resp).body()
-    }
-
-    suspend fun updateRoomVisibility(
+    suspend fun updateRoomConfig(
         baseUrl: String,
         token: String,
         roomId: String,
         visibleToAll: Boolean,
-        visibleMemberIds: List<String>
+        visibleMemberIds: List<String>,
+        aiEnabled: Boolean
     ): Result<RoomDto> = runCatching {
-        val resp = client.post("${normalizeUrl(baseUrl)}/api/v1/admin/rooms/$roomId/visibility") {
+        val resp = client.post("${normalizeUrl(baseUrl)}/api/v1/admin/rooms/$roomId/config") {
             header(HttpHeaders.Authorization, "Bearer $token")
             contentType(ContentType.Application.Json)
             setBody(
-                UpdateRoomVisibilityRequest(
+                UpdateRoomConfigRequest(
                     visibleToAll = visibleToAll,
-                    visibleMemberIds = visibleMemberIds
+                    visibleMemberIds = visibleMemberIds,
+                    aiEnabled = aiEnabled
                 )
             )
         }
         ensureSuccess(resp).body()
-    }
-
-    suspend fun deleteRoom(
-        baseUrl: String,
-        token: String,
-        roomId: String
-    ): Result<Unit> = runCatching {
-        val resp = client.delete("${normalizeUrl(baseUrl)}/api/v1/admin/rooms/$roomId") {
-            header(HttpHeaders.Authorization, "Bearer $token")
-        }
-        ensureSuccess(resp)
     }
 
     suspend fun fetchMessages(

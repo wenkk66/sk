@@ -58,6 +58,85 @@ function pseudoBase64(seedText: string, len: number): string {
   return result;
 }
 
+function createFixedRooms(baseTs: number): ChatRoom[] {
+  return [
+    {
+      id: 'channel-family',
+      name: '家庭',
+      description: '家庭日常沟通交流，默认全体成员可见',
+      createdAt: baseTs + 1,
+      isPublic: false,
+      visibleToAll: true,
+      visibleMemberIds: [],
+      channelKey: 'family',
+      aiEnabled: false,
+    },
+    {
+      id: 'channel-homework',
+      name: '作业',
+      description: '发送孩子作业照片或题目，开启 AI 后自动生成通俗辅导',
+      createdAt: baseTs + 2,
+      isPublic: false,
+      visibleToAll: true,
+      visibleMemberIds: [],
+      channelKey: 'homework',
+      aiEnabled: true,
+    },
+    {
+      id: 'channel-table',
+      name: '表格',
+      description: '发送图片或杂乱文本，开启 AI 后自动整理成规范表格',
+      createdAt: baseTs + 3,
+      isPublic: false,
+      visibleToAll: true,
+      visibleMemberIds: [],
+      channelKey: 'table',
+      aiEnabled: true,
+    },
+    {
+      id: 'channel-tasks',
+      name: '任务',
+      description: '家庭待办分工与事项提醒',
+      createdAt: baseTs + 4,
+      isPublic: false,
+      visibleToAll: true,
+      visibleMemberIds: [],
+      channelKey: 'tasks',
+      aiEnabled: false,
+    },
+    {
+      id: 'channel-private',
+      name: '私密',
+      description: '私密交流频道，可在授权管理中指定可见成员',
+      createdAt: baseTs + 5,
+      isPublic: false,
+      visibleToAll: false,
+      visibleMemberIds: [],
+      channelKey: 'private',
+      aiEnabled: false,
+    },
+  ];
+}
+
+function parseImageForAi(rawText: string): {
+  imageBase64?: string;
+  imageMimeType?: string;
+  text: string;
+} {
+  const prefix = '__HEARTH_IMAGE__:';
+  if (!rawText.startsWith(prefix)) {
+    return { text: rawText.trim() };
+  }
+  const rest = rawText.slice(prefix.length);
+  const pipeIdx = rest.indexOf('|');
+  const header = pipeIdx >= 0 ? rest.slice(0, pipeIdx) : rest;
+  const caption = pipeIdx >= 0 ? rest.slice(pipeIdx + 1).trim() : '';
+  const semiIdx = header.indexOf(';');
+  const imageMimeType = semiIdx >= 0 ? header.slice(0, semiIdx) || 'image/jpeg' : 'image/jpeg';
+  const imageBase64 = semiIdx >= 0 ? header.slice(semiIdx + 1).trim() : header.trim();
+  return { imageBase64, imageMimeType, text: caption };
+}
+
 const ADMIN_1_PASSCODE = deterministicPasscode32('admin-13800138000-fam1');
 const MOM_1_PASSCODE = deterministicPasscode32('member-13800138001-fam1');
 const AUNT_1_PASSCODE = deterministicPasscode32('member-13800138009-fam1');
@@ -116,21 +195,11 @@ const INITIAL_FAMILIES: FamilyBackendInstance[] = [
       { id: 'u-alex', phone: '13800138000', displayName: 'Alex', roleLabel: '管理员', online: true, pin: '1234', isAdmin: true },
       { id: 'u-mia', phone: '13800138001', displayName: 'Mia', roleLabel: '成员', online: true, pin: '1234', isAdmin: false },
     ],
-    rooms: [
-      {
-        id: 'public-square',
-        name: '家庭公屏',
-        description: '全体家庭成员公屏聊天',
-        createdAt: 1700000000000,
-        isPublic: true,
-        visibleToAll: true,
-        visibleMemberIds: [],
-      },
-    ],
+    rooms: createFixedRooms(1700000000000),
     messages: [
       {
         id: 'm-1',
-        roomId: 'public-square',
+        roomId: 'channel-family',
         senderId: 'u-mia',
         senderName: 'Mia',
         senderRole: '成员',
@@ -141,7 +210,7 @@ const INITIAL_FAMILIES: FamilyBackendInstance[] = [
       },
       {
         id: 'm-2',
-        roomId: 'public-square',
+        roomId: 'channel-family',
         senderId: 'u-alex',
         senderName: 'Alex',
         senderRole: '管理员',
@@ -194,21 +263,11 @@ const INITIAL_FAMILIES: FamilyBackendInstance[] = [
       { id: 'u2-leo', phone: '13900139000', displayName: 'Leo', roleLabel: '管理员', online: true, pin: '1234', isAdmin: true },
       { id: 'u2-kai', phone: '13900139001', displayName: 'Kai', roleLabel: '成员', online: true, pin: '1234', isAdmin: false },
     ],
-    rooms: [
-      {
-        id: 'public-square',
-        name: '家庭公屏',
-        description: '全体家庭成员公屏聊天',
-        createdAt: 1700000010000,
-        isPublic: true,
-        visibleToAll: true,
-        visibleMemberIds: [],
-      },
-    ],
+    rooms: createFixedRooms(1700000010000),
     messages: [
       {
         id: 'm2-1',
-        roomId: 'public-square',
+        roomId: 'channel-family',
         senderId: 'u2-leo',
         senderName: 'Leo',
         senderRole: '管理员',
@@ -245,6 +304,8 @@ export default function DualUiPreview() {
   const [savedAccounts, setSavedAccounts] = useState<SavedFrontendAccount[]>(INITIAL_SAVED_ACCOUNTS);
   const [activeAccountKey, setActiveAccountKey] = useState<string>(INITIAL_SAVED_ACCOUNTS[0].accountKey);
   const [latestAuthorizedEntry, setLatestAuthorizedEntry] = useState<AuthorizedPhoneEntry | null>(null);
+  const [aiPendingRoomId, setAiPendingRoomId] = useState<string | null>(null);
+  const [aiError, setAiError] = useState<string | null>(null);
   const [, setCopiedText] = useState('');
 
   const [consoleAdminByFamily, setConsoleAdminByFamily] = useState<Record<string, ConsoleAdminState>>({
@@ -279,7 +340,7 @@ export default function DualUiPreview() {
       ? activeFrontendFamily.members.find((m) => m.id === activeAccount.userId) ?? null
       : null;
   const visibleFrontendRooms = activeFrontendFamily.rooms.filter((room) => {
-    if (room.isPublic || room.visibleToAll !== false) return true;
+    if (room.visibleToAll !== false) return true;
     if (currentFrontendMember?.isAdmin) return true;
     return currentFrontendMember
       ? (room.visibleMemberIds ?? []).includes(currentFrontendMember.id)
@@ -612,6 +673,9 @@ export default function DualUiPreview() {
             activePassphrase={activeAccount?.passphrase ?? 'auto-family-cipher'}
             presets={presets}
             latestAuthorizedEntry={latestAuthorizedEntry}
+            aiPendingRoomId={aiPendingRoomId}
+            aiError={aiError}
+            onDismissAiError={() => setAiError(null)}
             onSwitchSavedAccount={(accountKey) => setActiveAccountKey(accountKey)}
             onReloginSavedAccount={(accountKey, password) => {
               const target = savedAccounts.find((a) => a.accountKey === accountKey);
@@ -634,54 +698,32 @@ export default function DualUiPreview() {
               );
             }}
             onConnectWithPasscode={handleConnectWithPasscode}
-            onCreateRoom={(name, description, visibleToAll, visibleMemberIds) => {
-              updateFamily(activeFrontendFamily.key, (fam) => ({
-                ...fam,
-                rooms: [
-                  ...fam.rooms,
-                  {
-                    id: `room-${fam.rooms.length + 1}-${Date.now()}`,
-                    name,
-                    description: description || '端到端加密频道',
-                    createdAt: BASE_TIME + fam.rooms.length * 1000,
-                    isPublic: false,
-                    visibleToAll,
-                    visibleMemberIds: visibleToAll ? [] : visibleMemberIds,
-                  },
-                ],
-              }));
-            }}
-            onUpdateRoomVisibility={(roomId, visibleToAll, visibleMemberIds) => {
+            onUpdateRoomConfig={(roomId, visibleToAll, visibleMemberIds, aiEnabled) => {
               updateFamily(activeFrontendFamily.key, (fam) => ({
                 ...fam,
                 rooms: fam.rooms.map((r) =>
-                  r.id === roomId && !r.isPublic
+                  r.id === roomId
                     ? {
                         ...r,
                         visibleToAll,
                         visibleMemberIds: visibleToAll ? [] : visibleMemberIds,
+                        aiEnabled,
                       }
                     : r
                 ),
               }));
             }}
-            onDeleteRoom={(roomId) => {
-              updateFamily(activeFrontendFamily.key, (fam) => ({
-                ...fam,
-                rooms: fam.rooms.filter((r) => r.id !== roomId || r.isPublic),
-                messages: fam.messages.filter((m) => m.roomId !== roomId),
-              }));
-            }}
             onSendMessage={(roomId, text, passphrase) => {
+              const targetFamilyKey = activeFrontendFamily.key;
               const sender = activeFrontendFamily.members.find((m) => m.id === activeAccount?.userId);
               if (!sender) return;
-              const ts = BASE_TIME + activeFrontendFamily.messages.length * 60_000;
-              updateFamily(activeFrontendFamily.key, (fam) => ({
+              const ts = Date.now();
+              updateFamily(targetFamilyKey, (fam) => ({
                 ...fam,
                 messages: [
                   ...fam.messages,
                   {
-                    id: `m-${fam.messages.length + 1}`,
+                    id: `m-${ts}-${fam.messages.length + 1}`,
                     roomId,
                     senderId: sender.id,
                     senderName: sender.displayName,
@@ -693,6 +735,58 @@ export default function DualUiPreview() {
                   },
                 ],
               }));
+
+              const targetRoom = activeFrontendFamily.rooms.find((r) => r.id === roomId);
+              if (targetRoom?.aiEnabled && !text.startsWith('__HEARTH_VOICE__:')) {
+                const parsed = parseImageForAi(text);
+                if (parsed.text || parsed.imageBase64) {
+                  setAiError(null);
+                  setAiPendingRoomId(roomId);
+                  void fetch('/api/channel-ai', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      channelKey: targetRoom.channelKey ?? '',
+                      channelName: targetRoom.name,
+                      text: parsed.text,
+                      imageBase64: parsed.imageBase64,
+                      imageMimeType: parsed.imageMimeType,
+                    }),
+                  })
+                    .then(async (res) => {
+                      const data = (await res.json()) as { replyText?: string; error?: string };
+                      if (!res.ok || !data.replyText) {
+                        throw new Error(data.error || `HTTP ${res.status}`);
+                      }
+                      const replyTs = Date.now();
+                      const replyText = data.replyText;
+                      updateFamily(targetFamilyKey, (fam) => ({
+                        ...fam,
+                        messages: [
+                          ...fam.messages,
+                          {
+                            id: `ai-${replyTs}-${fam.messages.length + 1}`,
+                            roomId,
+                            senderId: 'ai-assistant',
+                            senderName: 'AI 助手',
+                            senderRole: 'AI助手',
+                            plaintext: replyText,
+                            ciphertextPreview: `${pseudoBase64(`${passphrase}:${replyText}`, 28)}==`,
+                            ivPreview: pseudoBase64(`${roomId}:${replyTs}`, 12),
+                            createdAt: replyTs,
+                          },
+                        ],
+                      }));
+                    })
+                    .catch((err) => {
+                      const msg = err instanceof Error ? err.message : '调用 AI 模型失败';
+                      setAiError(msg);
+                    })
+                    .finally(() => {
+                      setAiPendingRoomId((prev) => (prev === roomId ? null : prev));
+                    });
+                }
+              }
             }}
             onAuthorizePhone={(phone, note) =>
               handleAuthorizePhone(activeFrontendFamily.key, phone, note)
