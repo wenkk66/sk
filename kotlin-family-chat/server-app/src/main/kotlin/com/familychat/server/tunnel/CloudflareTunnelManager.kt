@@ -585,7 +585,8 @@ class CloudflareTunnelManager(
             if (boundTcp != null) {
                 tcpJob = scope.launch(Dispatchers.IO) {
                     while (!closed && isActive) {
-                        val client = runCatching { boundTcp.accept() }.getOrNull() ?: run {
+                        val client = runCatching { boundTcp.accept() }.getOrNull()
+                        if (client == null) {
                             if (closed || boundTcp.isClosed) break
                             continue
                         }
