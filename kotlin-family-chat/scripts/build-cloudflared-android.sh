@@ -55,11 +55,16 @@ if not re.search(r'^\s*"os"\s*$', src, re.MULTILINE):
         raise RuntimeError("Failed to inject os import into dnsconfig_unix.go")
     src = new_src
 
-# 2. Redirect /etc/resolv.conf reads to HEARTH_RESOLV_CONF when set
+# 2. Allow HEARTH_FORCE_DNS=1 to return hearthAndroidFallbackNS() with explicit host:port entries,
+#    and redirect /etc/resolv.conf reads to HEARTH_RESOLV_CONF when set
 open_pattern = r'(\b\w+),\s*err\s*:=\s*open\(filename\)'
 def replace_open(m):
     var = m.group(1)
-    return f'''targetFile := filename
+    return f'''if os.Getenv("HEARTH_FORCE_DNS") == "1" && os.Getenv("HEARTH_DNS_SERVERS") != "" {{
+\t\tconf.servers = hearthAndroidFallbackNS()
+\t\treturn conf
+\t}}
+\ttargetFile := filename
 \tif envResolv := os.Getenv("HEARTH_RESOLV_CONF"); envResolv != "" && filename == "/etc/resolv.conf" {{
 \t\ttargetFile = envResolv
 \t}}
@@ -116,7 +121,7 @@ func hearthAndroidFallbackNS() []string {
 \t\t\treturn out
 \t\t}
 \t}
-\treturn []string{"223.5.5.5:53", "119.29.29.29:53", "1.1.1.1:53", "8.8.8.8:53"}
+\treturn []string{"1.1.1.1:53", "223.5.5.5:53", "119.29.29.29:53", "8.8.8.8:53"}
 }
 '''
 src = src + "\n" + helper
@@ -157,6 +162,16 @@ func TestHearthAndroidDNSFallback(t *testing.T) {
 	if len(envConf.servers) != 1 || envConf.servers[0] != "9.9.9.9:53" {
 		t.Fatalf("unexpected env resolv servers: %v", envConf.servers)
 	}
+
+	t.Setenv("HEARTH_FORCE_DNS", "1")
+	t.Setenv("HEARTH_DNS_SERVERS", "127.0.0.1:45353,1.1.1.1:53")
+	forcedConf := dnsReadConfig("/etc/resolv.conf")
+	if forcedConf.err != nil {
+		t.Fatalf("expected nil forcedConf.err, got %v", forcedConf.err)
+	}
+	if len(forcedConf.servers) < 2 || forcedConf.servers[0] != "127.0.0.1:45353" || forcedConf.servers[1] != "1.1.1.1:53" {
+		t.Fatalf("unexpected forced dns servers: %v", forcedConf.servers)
+	}
 }
 GOEOF
 
@@ -168,7 +183,7 @@ echo "Verifying patched net package..."
 (cd "$CUSTOM_GOROOT/src/net" && CGO_ENABLED=0 go test -v -run TestHearthAndroidDNSFallback .)
 rm -f "$CUSTOM_GOROOT/src/net/hearth_dns_test.go"
 
-# Also add DefaultResolver failover Dial hook inside cloudflared cmd package
+# Add DefaultResolver local DoH-backed proxy + public failover Dial hook inside cloudflared cmd package
 cat <<'GOEOF' > "$SRC_DIR/cmd/cloudflared/android_dns_init.go"
 package main
 
@@ -183,10 +198,23 @@ import (
 
 func init() {
 	servers := hearthParseDNSServers()
+	localProxy := strings.TrimSpace(os.Getenv("HEARTH_LOCAL_DNS_ADDR"))
 	var rr atomic.Uint64
 	baseDialer := &net.Dialer{Timeout: 3 * time.Second}
+	localDialer := &net.Dialer{Timeout: 1500 * time.Millisecond}
 	net.DefaultResolver.PreferGo = true
 	net.DefaultResolver.Dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+		if localProxy != "" {
+			localNet := network
+			if strings.HasPrefix(network, "udp") {
+				localNet = "udp4"
+			} else if strings.HasPrefix(network, "tcp") {
+				localNet = "tcp4"
+			}
+			if conn, err := localDialer.DialContext(ctx, localNet, localProxy); err == nil {
+				return conn, nil
+			}
+		}
 		target := address
 		if hearthIsLoopbackDNS(address) && len(servers) > 0 {
 			idx := rr.Add(1) - 1
@@ -211,7 +239,7 @@ func init() {
 func hearthParseDNSServers() []string {
 	raw := strings.TrimSpace(os.Getenv("HEARTH_DNS_SERVERS"))
 	if raw == "" {
-		return []string{"223.5.5.5:53", "119.29.29.29:53", "1.1.1.1:53", "8.8.8.8:53"}
+		return []string{"1.1.1.1:53", "223.5.5.5:53", "119.29.29.29:53", "8.8.8.8:53"}
 	}
 	parts := strings.FieldsFunc(raw, func(r rune) bool {
 		return r == ',' || r == ';' || r == ' '
@@ -230,7 +258,7 @@ func hearthParseDNSServers() []string {
 		out = append(out, s)
 	}
 	if len(out) == 0 {
-		return []string{"223.5.5.5:53", "119.29.29.29:53", "1.1.1.1:53", "8.8.8.8:53"}
+		return []string{"1.1.1.1:53", "223.5.5.5:53", "119.29.29.29:53", "8.8.8.8:53"}
 	}
 	return out
 }

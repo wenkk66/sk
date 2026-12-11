@@ -11,7 +11,6 @@ import com.familychat.client.network.ChatApiClient
 import com.familychat.client.network.UnauthorizedSessionException
 import com.familychat.shared.AdminOverviewDto
 import com.familychat.shared.AuthorizedPhoneDto
-import com.familychat.shared.ChangePinRequest
 import com.familychat.shared.CryptoBox
 import com.familychat.shared.HearthProtocol
 import com.familychat.shared.LoginRequest
@@ -190,26 +189,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun checkManagerHealth(managerUrl: String) {
-        if (managerUrl.isBlank()) {
-            _uiState.update { it.copy(error = "请填写管理端地址") }
-            return
-        }
-        viewModelScope.launch {
-            _uiState.update { it.copy(loading = true, error = null) }
-            apiClient.checkManagerHealth(managerUrl).onSuccess { health ->
-                val msg = if (health.ok && health.authStoreBound) {
-                    "管理端已就绪 (authStoreBound: true)"
-                } else {
-                    "管理端可访问，但授权存储尚未绑定 (authStoreBound=${health.authStoreBound})"
-                }
-                _uiState.update { it.copy(loading = false, notice = msg) }
-            }.onFailure { err ->
-                _uiState.update { it.copy(loading = false, error = err.message ?: "无法连接管理端") }
-            }
-        }
-    }
-
     /**
      * Unified 1-step login/join flow:
      * 1. Call Management Portal POST /api/external/client/login with (phone, 32-char passcode).
@@ -365,11 +344,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     messages = emptyList(),
                     wsConnected = false,
                     route = ClientRoute.ROOMS,
-                    notice = if (authResp.user.isAdmin) {
-                        "已以管理员身份接入 $familyName（$targetUrl）"
-                    } else {
-                        "已安全接入 $familyName（$targetUrl）"
-                    }
+                    notice = null
                 )
             }
             loadWorkspaceAndConnect()
@@ -457,87 +432,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     messages = emptyList(),
                     wsConnected = false,
                     route = ClientRoute.ROOMS,
-                    notice = "已重新登录 $familyName（${auth.user.displayName}）"
+                    notice = null
                 )
             }
             loadWorkspaceAndConnect()
-        }
-    }
-
-    fun updateFamilyPassphrase(newPassphrase: String) {
-        val trimmed = newPassphrase.trim()
-        if (trimmed.length < 4) {
-            _uiState.update { it.copy(error = "家庭加密密钥至少 4 位") }
-            return
-        }
-        val state = _uiState.value
-        val familyId = state.expectedFamilyId.ifBlank { state.serverInfo?.familyId.orEmpty() }
-        viewModelScope.launch {
-            applyCipherKey(trimmed, familyId)
-            sessionStore.updateActivePassphrase(trimmed)
-            _uiState.update {
-                it.copy(
-                    familyPassphrase = trimmed,
-                    notice = "已更新本机加密密钥并重新解密消息"
-                )
-            }
-            val currentRoom = state.activeRoom
-            if (currentRoom != null && state.token.isNotBlank() && state.serverUrl.isNotBlank()) {
-                apiClient.fetchMessages(state.serverUrl, state.token, currentRoom.id)
-                    .onSuccess { list ->
-                        val decrypted = list.map { decryptDto(it) }
-                        _uiState.update { cur ->
-                            if (cur.activeRoom?.id == currentRoom.id) {
-                                cur.copy(messages = decrypted)
-                            } else cur
-                        }
-                    }
-            }
-        }
-    }
-
-    fun changePin(currentPin: String, newPin: String) {
-        val state = _uiState.value
-        if (newPin.length < 4) {
-            _uiState.update { it.copy(error = "新登录密码至少 4 位") }
-            return
-        }
-        viewModelScope.launch {
-            _uiState.update { it.copy(loading = true, error = null) }
-            val result = apiClient.changePin(
-                state.serverUrl,
-                state.token,
-                ChangePinRequest(currentPin = currentPin, newPin = newPin)
-            )
-            result.onSuccess { auth ->
-                val familyId = auth.familyId.ifBlank { state.expectedFamilyId }
-                val cipherKey = auth.familyCipherKey.trim().ifBlank { state.familyPassphrase }
-                if (cipherKey.isNotBlank()) {
-                    applyCipherKey(cipherKey, familyId)
-                }
-                sessionStore.saveAuth(
-                    token = auth.token,
-                    userId = auth.user.id,
-                    displayName = auth.user.displayName,
-                    roleLabel = auth.user.roleLabel,
-                    phone = auth.user.phone,
-                    isAdmin = auth.user.isAdmin,
-                    familyName = _uiState.value.serverInfo?.familyName.orEmpty(),
-                    familyCipherKey = cipherKey
-                )
-                _uiState.update {
-                    it.copy(
-                        loading = false,
-                        token = auth.token,
-                        currentUser = auth.user,
-                        familyPassphrase = cipherKey,
-                        notice = "登录密码已修改，安全凭证已刷新"
-                    )
-                }
-                loadWorkspaceAndConnect()
-            }.onFailure { err ->
-                _uiState.update { it.copy(loading = false, error = err.message ?: "修改密码失败") }
-            }
         }
     }
 
@@ -667,7 +565,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 isAdmin = resolvedIsAdmin
             )
 
-            val familyDisplay = info.familyName.ifBlank { switched.familyName.ifBlank { switched.serverUrl } }
             _uiState.update {
                 it.copy(
                     loading = false,
@@ -681,7 +578,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                         isAdmin = resolvedIsAdmin
                     ),
                     route = ClientRoute.ROOMS,
-                    notice = "已切换至 $familyDisplay（${switched.displayName}）"
+                    notice = null
                 )
             }
             loadWorkspaceAndConnect()
@@ -1164,18 +1061,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     route = ClientRoute.CONNECT
                 )
             }
-        }
-    }
-
-    fun resetConnection() {
-        wsJob?.cancel()
-        workspaceJob?.cancel()
-        derivedKey = null
-        legacyDerivedKey = null
-        viewModelScope.launch {
-            apiClient.disconnectWebSocket()
-            sessionStore.clearAll()
-            _uiState.value = ChatUiState(notice = "已清除本机保存的全部家庭账号与密钥")
         }
     }
 

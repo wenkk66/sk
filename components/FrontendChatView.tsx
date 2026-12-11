@@ -5,11 +5,8 @@ import {
   ArrowLeft,
   ArrowLeftRight,
   Check,
-  ChevronDown,
   ChevronRight,
-  ChevronUp,
   Copy,
-  KeyRound,
   Lock,
   LogOut,
   Plus,
@@ -117,7 +114,6 @@ interface FrontendChatViewProps {
   onSwitchSavedAccount: (accountKey: string) => void;
   onReloginSavedAccount: (accountKey: string, password: string) => string | null;
   onRemoveSavedAccount: (accountKey: string) => void;
-  onResetAllAccounts: () => void;
   onLogoutCurrentAccount: () => void;
   onConnectWithPasscode: (params: {
     managerUrl: string;
@@ -126,8 +122,6 @@ interface FrontendChatViewProps {
     displayName: string;
     password: string;
   }) => { ok: true } | { ok: false; error: string };
-  onUpdatePassphrase: (passphrase: string) => void;
-  onChangePin: (userId: string, currentPin: string, newPin: string) => string | null;
   onCreateRoom: (name: string, description: string) => void;
   onSendMessage: (roomId: string, text: string, passphrase: string) => void;
   onAuthorizePhone: (phone: string, note: string) => { ok: true; entry: AuthorizedPhoneEntry } | { ok: false; error: string };
@@ -170,11 +164,8 @@ export default function FrontendChatView({
   onSwitchSavedAccount,
   onReloginSavedAccount,
   onRemoveSavedAccount,
-  onResetAllAccounts,
   onLogoutCurrentAccount,
   onConnectWithPasscode,
-  onUpdatePassphrase,
-  onChangePin,
   onCreateRoom,
   onSendMessage,
   onAuthorizePhone,
@@ -198,14 +189,11 @@ export default function FrontendChatView({
   const [draft, setDraft] = useState('');
 
   // Connect screen form state
-  const [managerUrl, setManagerUrl] = useState(server.managerUrl);
   const [phoneInput, setPhoneInput] = useState('');
   const [passcodeInput, setPasscodeInput] = useState('');
   const [displayNameInput, setDisplayNameInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
-  const [showAdvanced, setShowAdvanced] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
-  const [managerHealthNotice, setManagerHealthNotice] = useState<string | null>(null);
 
   // Admin console form state
   const [authPhoneInput, setAuthPhoneInput] = useState('');
@@ -217,12 +205,6 @@ export default function FrontendChatView({
   const [reloginTarget, setReloginTarget] = useState<SavedFrontendAccount | null>(null);
   const [reloginPassword, setReloginPassword] = useState('');
   const [reloginError, setReloginError] = useState<string | null>(null);
-  const [showSecurityModal, setShowSecurityModal] = useState(false);
-  const [securityTab, setSecurityTab] = useState<'pin' | 'key'>('pin');
-  const [currentPin, setCurrentPin] = useState('');
-  const [newPin, setNewPin] = useState('');
-  const [newPassphrase, setNewPassphrase] = useState(activePassphrase);
-  const [securityNotice, setSecurityNotice] = useState<string | null>(null);
   const [showCreateRoomModal, setShowCreateRoomModal] = useState(false);
   const [newRoomName, setNewRoomName] = useState('');
   const [newRoomDesc, setNewRoomDesc] = useState('');
@@ -263,7 +245,7 @@ export default function FrontendChatView({
     e.preventDefault();
     setConnectError(null);
     const res = onConnectWithPasscode({
-      managerUrl,
+      managerUrl: server.managerUrl,
       phone: phoneInput,
       passcode: passcodeInput,
       displayName: displayNameInput,
@@ -515,51 +497,7 @@ export default function FrontendChatView({
             >
               验证口令码并进入家庭
             </button>
-
-            <div className="border-t border-[#E1E5E0] pt-3">
-              <button
-                type="button"
-                onClick={() => setShowAdvanced((v) => !v)}
-                className="w-full flex items-center justify-between text-xs text-[#5D6660] py-1"
-              >
-                <span>管理端地址与连通测试</span>
-                {showAdvanced ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-              </button>
-
-              {showAdvanced && (
-                <div className="mt-3 space-y-2.5">
-                  <input
-                    type="text"
-                    value={managerUrl}
-                    onChange={(e) => setManagerUrl(e.target.value)}
-                    className="w-full h-10 px-3 rounded-xl border border-[#E1E5E0] bg-[#FAFBF9] text-xs font-mono text-[#111827]"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setManagerHealthNotice(`管理端 ${managerUrl} 连通正常`)}
-                    className="w-full h-10 rounded-xl border border-[#E1E5E0] text-xs font-semibold text-[#111827] hover:bg-[#FAFBF9]"
-                  >
-                    检测管理端状态
-                  </button>
-                  {managerHealthNotice && (
-                    <div className="text-xs text-[#15803D]">{managerHealthNotice}</div>
-                  )}
-                </div>
-              )}
-            </div>
           </form>
-
-          {savedAccounts.length > 0 && (
-            <div className="text-center">
-              <button
-                type="button"
-                onClick={onResetAllAccounts}
-                className="text-xs text-[#B91C1C] hover:underline"
-              >
-                清除本机保存的全部家庭账号
-              </button>
-            </div>
-          )}
         </div>
 
         {/* Relogin Modal */}
@@ -982,18 +920,6 @@ export default function FrontendChatView({
               )}
               <button
                 type="button"
-                onClick={() => {
-                  setNewPassphrase(activePassphrase);
-                  setSecurityNotice(null);
-                  setShowSecurityModal(true);
-                }}
-                className="p-2 rounded-xl text-[#5D6660] hover:bg-[#EEF1EE]"
-                title="账号安全设置"
-              >
-                <KeyRound className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
                 onClick={onLogoutCurrentAccount}
                 className="p-2 rounded-xl text-[#5D6660] hover:bg-[#EEF1EE]"
                 title="退出当前登录"
@@ -1064,19 +990,6 @@ export default function FrontendChatView({
               <div className="text-sm font-bold text-[#111827]">{activeRoom?.name ?? '家庭频道'}</div>
               <div className="text-[11px] text-[#5D6660]">端到端加密 · 实时在线</div>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                setSecurityTab('key');
-                setNewPassphrase(activePassphrase);
-                setSecurityNotice(null);
-                setShowSecurityModal(true);
-              }}
-              className="p-2 rounded-xl text-[#5D6660] hover:bg-[#EEF1EE]"
-              title="端到端密钥设置"
-            >
-              <KeyRound className="w-4 h-4" />
-            </button>
           </div>
 
           <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-4">
@@ -1143,100 +1056,6 @@ export default function FrontendChatView({
           </form>
         </div>
       </div>
-
-      {/* Security Dialog */}
-      {showSecurityModal && (
-        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-white rounded-[20px] border border-[#E1E5E0] p-5 space-y-4">
-            <h3 className="text-base font-bold text-[#111827]">账号安全设置</h3>
-            <div className="grid grid-cols-2 p-1 rounded-xl bg-[#EEF1EE] text-xs font-semibold">
-              <button
-                type="button"
-                onClick={() => setSecurityTab('pin')}
-                className={`py-2 rounded-lg transition-colors ${
-                  securityTab === 'pin' ? 'bg-white text-[#111827]' : 'text-[#5D6660]'
-                }`}
-              >
-                修改登录密码
-              </button>
-              <button
-                type="button"
-                onClick={() => setSecurityTab('key')}
-                className={`py-2 rounded-lg transition-colors ${
-                  securityTab === 'key' ? 'bg-white text-[#111827]' : 'text-[#5D6660]'
-                }`}
-              >
-                端到端密钥
-              </button>
-            </div>
-
-            {securityTab === 'pin' ? (
-              <div className="space-y-3">
-                <input
-                  type="password"
-                  value={currentPin}
-                  onChange={(e) => setCurrentPin(e.target.value)}
-                  placeholder="当前登录密码"
-                  className="w-full h-11 px-3.5 rounded-[14px] border border-[#E1E5E0] bg-[#FAFBF9] text-sm"
-                />
-                <input
-                  type="password"
-                  value={newPin}
-                  onChange={(e) => setNewPin(e.target.value)}
-                  placeholder="新登录密码（至少 4 位）"
-                  className="w-full h-11 px-3.5 rounded-[14px] border border-[#E1E5E0] bg-[#FAFBF9] text-sm"
-                />
-              </div>
-            ) : (
-              <div className="space-y-3">
-                <p className="text-xs text-[#5D6660]">
-                  登录时已自动从家庭后端同步密钥；仅当提示解密异常时需手动核对。
-                </p>
-                <input
-                  type="password"
-                  value={newPassphrase}
-                  onChange={(e) => setNewPassphrase(e.target.value)}
-                  placeholder="端到端加密密钥（至少 4 位）"
-                  className="w-full h-11 px-3.5 rounded-[14px] border border-[#E1E5E0] bg-[#FAFBF9] text-sm"
-                />
-              </div>
-            )}
-
-            {securityNotice && <div className="text-xs text-[#1D4ED8]">{securityNotice}</div>}
-
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setShowSecurityModal(false)}
-                className="px-4 py-2 text-xs font-semibold text-[#5D6660]"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  if (securityTab === 'pin' && currentUser) {
-                    const err = onChangePin(currentUser.id, currentPin, newPin);
-                    if (err) {
-                      setSecurityNotice(err);
-                      return;
-                    }
-                    setCurrentPin('');
-                    setNewPin('');
-                    setShowSecurityModal(false);
-                  } else if (newPassphrase.trim().length >= 4) {
-                    onUpdatePassphrase(newPassphrase.trim());
-                    setShowSecurityModal(false);
-                  }
-                }}
-                className="px-4 py-2 rounded-xl bg-[#1D4ED8] text-white text-xs font-semibold"
-              >
-                保存
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* Create Room Modal */}
       {showCreateRoomModal && (

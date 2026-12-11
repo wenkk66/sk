@@ -13,7 +13,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -42,20 +41,16 @@ import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Key
-import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -235,14 +230,6 @@ class ServerActivity : ComponentActivity() {
                                     action = HearthServerService.ACTION_RESYNC_PENDING_PHONES
                                 }
                             )
-                        },
-                        onResetPairing = {
-                            startService(
-                                Intent(this, HearthServerService::class.java).apply {
-                                    action = HearthServerService.ACTION_RESET_PAIRING
-                                }
-                            )
-                            adminVm.resetConsoleAuthState()
                         }
                     )
                 }
@@ -327,9 +314,6 @@ private fun BackendAuthScreen(
     var displayName by remember(state.displayName, state.configured) { mutableStateOf(state.displayName) }
     var password by remember(state.configured) { mutableStateOf("") }
     var confirmPassword by remember(state.configured) { mutableStateOf("") }
-    var managerUrl by remember(state.managerUrl) { mutableStateOf(state.managerUrl) }
-    var familyName by remember { mutableStateOf("") }
-    var showAdvanced by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -358,7 +342,7 @@ private fun BackendAuthScreen(
                 )
             }
             Text(
-                text = "HearthChat 家庭服务端",
+                text = "HearthChat 服务端",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
                 color = ServerInk
@@ -368,7 +352,7 @@ private fun BackendAuthScreen(
         Spacer(modifier = Modifier.height(14.dp))
 
         Text(
-            text = if (state.configured) "解锁控制台" else "激活家庭服务端",
+            text = if (state.configured) "解锁控制台" else "激活服务端",
             fontSize = 26.sp,
             lineHeight = 32.sp,
             fontWeight = FontWeight.Bold,
@@ -454,13 +438,13 @@ private fun BackendAuthScreen(
                         onLogin(phone, password)
                     } else {
                         onActivate(
-                            managerUrl,
+                            state.managerUrl,
                             phone,
                             passcode,
                             displayName,
                             password,
                             confirmPassword,
-                            familyName
+                            ""
                         )
                     }
                 },
@@ -485,37 +469,6 @@ private fun BackendAuthScreen(
                     )
                 }
             }
-
-            if (!state.configured) {
-                HorizontalDivider(color = ServerBorder)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable { showAdvanced = !showAdvanced }
-                        .padding(vertical = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("管理端地址与家庭名称", style = MaterialTheme.typography.bodySmall, color = ServerMuted)
-                    Icon(
-                        imageVector = if (showAdvanced) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                        contentDescription = null,
-                        tint = ServerMuted
-                    )
-                }
-                AnimatedVisibility(visible = showAdvanced) {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        ServerField(value = managerUrl, onValueChange = { managerUrl = it }, label = "管理端地址", monospace = true)
-                        ServerField(
-                            value = familyName,
-                            onValueChange = { familyName = it },
-                            label = "空间名称（可选）",
-                            placeholder = "留空则使用管理端配置或管理员昵称"
-                        )
-                    }
-                }
-            }
         }
     }
 }
@@ -531,11 +484,9 @@ private fun ServerAdminRoot(
     consoleDisplayName: String,
     onLockConsole: () -> Unit,
     onRevokeAuthorizedPhone: (String) -> Unit,
-    onResyncPendingPhones: () -> Unit,
-    onResetPairing: () -> Unit
+    onResyncPendingPhones: () -> Unit
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
-    var showUnbindDialog by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
     val uiScope = rememberCoroutineScope()
     val showSnackbar: (String) -> Unit = { msg ->
@@ -570,9 +521,6 @@ private fun ServerAdminRoot(
                             }
                         },
                         actions = {
-                            IconButton(onClick = { showUnbindDialog = true }) {
-                                Icon(Icons.Default.LinkOff, contentDescription = "解绑当前空间", tint = ServerMuted)
-                            }
                             IconButton(onClick = onLockConsole) {
                                 Icon(Icons.Default.Lock, contentDescription = "锁定控制台")
                             }
@@ -633,32 +581,6 @@ private fun ServerAdminRoot(
             }
         }
     }
-
-    if (showUnbindDialog) {
-        AlertDialog(
-            onDismissRequest = { showUnbindDialog = false },
-            title = { Text("确认解绑当前家庭？", fontWeight = FontWeight.Bold) },
-            text = {
-                Text(
-                    text = "解绑后将停止后台服务并清空本机授权口令、聊天密文与管理员凭据，之后可使用新手机号重新激活。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = ServerMuted
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showUnbindDialog = false
-                        onResetPairing()
-                    },
-                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
-                ) { Text("确认解绑") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showUnbindDialog = false }) { Text("取消") }
-            }
-        )
-    }
 }
 
 @Composable
@@ -697,7 +619,9 @@ private fun AuthorizedPhonesTab(
     val unsyncedCount = authorizedPhones.count {
         HearthProtocol.normalizePhone(it.phone) != normAdmin && !it.syncedToManager
     }
-    val runtimeIssue = runtime.error ?: runtime.tunnel.error ?: runtime.tunnel.vpnWarning
+    val runtimeIssue = runtime.error
+        ?: runtime.tunnel.error
+        ?: runtime.tunnel.vpnWarning?.takeIf { !runtime.tunnel.connected && runtime.tunnel.reconnectAttempt >= 1 }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -879,15 +803,13 @@ private fun AuthorizedPhonesTab(
                                         if (entry.passcode.isNotBlank()) {
                                             IconButton(
                                                 onClick = {
-                                                    clipboard.setText(
-                                                        AnnotatedString("手机号：${entry.phone}\n32位口令码：${entry.passcode}")
-                                                    )
-                                                    onShowMessage("已复制 ${entry.phone} 的账号与 32 位口令码")
+                                                    clipboard.setText(AnnotatedString(entry.passcode))
+                                                    onShowMessage("已复制 32 位口令码")
                                                 }
                                             ) {
                                                 Icon(
                                                     Icons.Default.ContentCopy,
-                                                    contentDescription = "复制手机号和口令码",
+                                                    contentDescription = "复制口令码",
                                                     tint = ServerSpruce
                                                 )
                                             }

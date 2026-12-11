@@ -4,8 +4,6 @@ import { useEffect, useState } from 'react';
 import {
   ArrowLeftRight,
   Check,
-  ChevronDown,
-  ChevronUp,
   Cloud,
   Copy,
   Download,
@@ -18,7 +16,6 @@ import {
   RefreshCw,
   Sparkles,
   Trash2,
-  Unlink,
 } from 'lucide-react';
 import type { ChatMessage, ServerState } from './FrontendChatView';
 
@@ -150,7 +147,6 @@ interface BackendServerViewProps {
   onLockConsole: () => void;
   onRevokeAuthorizedPhone: (phone: string) => void;
   onResyncPendingPhones: () => void;
-  onResetPairing: () => void;
   onCopyToClipboard: (text: string) => void;
 }
 
@@ -163,7 +159,6 @@ export default function BackendServerView({
   onLockConsole,
   onRevokeAuthorizedPhone,
   onResyncPendingPhones,
-  onResetPairing,
   onCopyToClipboard,
 }: BackendServerViewProps) {
   const [selectedTab, setSelectedTab] = useState<BackendTab>('phones');
@@ -174,13 +169,9 @@ export default function BackendServerView({
   const [displayName, setDisplayName] = useState(consoleAdmin.displayName || '');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
-  const [managerUrl, setManagerUrl] = useState(server.managerUrl);
-  const [familyName, setFamilyName] = useState('');
-  const [showAuthAdvanced, setShowAuthAdvanced] = useState(false);
 
-  // Authorized phones copy feedback & unbind dialog
+  // Authorized phones copy feedback
   const [copiedPhone, setCopiedPhone] = useState<string | null>(null);
-  const [showUnbindModal, setShowUnbindModal] = useState(false);
 
   // Offline AI state (NO secondary verification!)
   const [deviceRamGb] = useState(8);
@@ -313,10 +304,10 @@ export default function BackendServerView({
               <div className="w-9 h-9 rounded-xl bg-[#0F172A] flex items-center justify-center text-[#5EEAD4]">
                 <Cloud className="w-4 h-4" />
               </div>
-              <span className="text-base font-bold text-[#111827]">HearthChat 家庭服务端</span>
+              <span className="text-base font-bold text-[#111827]">HearthChat 服务端</span>
             </div>
             <h1 className="text-[26px] leading-tight font-bold text-[#111827] pt-1">
-              {consoleAdmin.configured ? '解锁控制台' : '激活家庭服务端'}
+              {consoleAdmin.configured ? '解锁控制台' : '激活服务端'}
             </h1>
             <p className="text-sm text-[#5D6661]">
               {consoleAdmin.configured
@@ -332,13 +323,13 @@ export default function BackendServerView({
                 onLoginConsoleAdmin(phone, password);
               } else {
                 onActivateFromManager({
-                  managerUrl,
+                  managerUrl: server.managerUrl,
                   phone,
                   passcode,
                   displayName,
                   password,
                   confirmPassword,
-                  familyName,
+                  familyName: '',
                 });
               }
             }}
@@ -444,36 +435,6 @@ export default function BackendServerView({
             >
               {consoleAdmin.configured ? '登录进入控制台' : '验证授权并自动启动'}
             </button>
-
-            {!consoleAdmin.configured && (
-              <div className="border-t border-[#E0E5E2] pt-3">
-                <button
-                  type="button"
-                  onClick={() => setShowAuthAdvanced((v) => !v)}
-                  className="w-full flex items-center justify-between text-xs text-[#5D6661]"
-                >
-                  <span>管理端地址与家庭名称</span>
-                  {showAuthAdvanced ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-                </button>
-                {showAuthAdvanced && (
-                  <div className="mt-3 space-y-2.5">
-                    <input
-                      type="text"
-                      value={managerUrl}
-                      onChange={(e) => setManagerUrl(e.target.value)}
-                      className="w-full h-10 px-3 rounded-xl border border-[#E0E5E2] bg-[#FAFBFA] text-xs font-mono"
-                    />
-                    <input
-                      type="text"
-                      value={familyName}
-                      onChange={(e) => setFamilyName(e.target.value)}
-                      placeholder="空间名称（可选，留空使用默认）"
-                      className="w-full h-10 px-3 rounded-xl border border-[#E0E5E2] bg-[#FAFBFA] text-xs"
-                    />
-                  </div>
-                )}
-              </div>
-            )}
           </form>
         </div>
       </div>
@@ -493,14 +454,6 @@ export default function BackendServerView({
             </div>
           </div>
           <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() => setShowUnbindModal(true)}
-              className="p-2 rounded-xl text-[#5D6661] hover:bg-[#EDF1EF]"
-              title="解绑当前家庭"
-            >
-              <Unlink className="w-4 h-4" />
-            </button>
             <button
               type="button"
               onClick={onLockConsole}
@@ -579,14 +532,9 @@ export default function BackendServerView({
                           {entry.passcode && (
                             <button
                               type="button"
-                              onClick={() =>
-                                copyEntry(
-                                  entry.phone,
-                                  `手机号：${entry.phone}\n32位口令码：${entry.passcode}`
-                                )
-                              }
+                              onClick={() => copyEntry(entry.phone, entry.passcode)}
                               className="p-2 text-[#0F6E63] hover:bg-[#E3F3F0] rounded-lg"
-                              title="复制手机号和口令码"
+                              title="复制口令码"
                             >
                               {copiedPhone === entry.phone ? (
                                 <Check className="w-4 h-4" />
@@ -1045,36 +993,6 @@ export default function BackendServerView({
           </button>
         </div>
       </div>
-
-      {showUnbindModal && (
-        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
-          <div className="w-full max-w-sm bg-white rounded-[20px] border border-[#E0E5E2] p-5 space-y-4">
-            <h3 className="text-base font-bold text-[#111827]">确认解绑当前家庭？</h3>
-            <p className="text-xs text-[#5D6661] leading-relaxed">
-              解绑后将停止后台服务并清空本机授权口令、聊天密文与管理员凭据，之后可使用新手机号重新激活。
-            </p>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setShowUnbindModal(false)}
-                className="px-4 py-2 text-xs font-semibold text-[#5D6661]"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setShowUnbindModal(false);
-                  onResetPairing();
-                }}
-                className="px-4 py-2 rounded-xl bg-[#B91C1C] text-white text-xs font-semibold"
-              >
-                确认解绑
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

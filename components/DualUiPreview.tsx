@@ -605,10 +605,6 @@ export default function DualUiPreview() {
                 setActiveAccountKey(next[0]?.accountKey ?? '');
               }
             }}
-            onResetAllAccounts={() => {
-              setSavedAccounts([]);
-              setActiveAccountKey('');
-            }}
             onLogoutCurrentAccount={() => {
               if (!activeAccount) return;
               setSavedAccounts((prev) =>
@@ -618,25 +614,6 @@ export default function DualUiPreview() {
               );
             }}
             onConnectWithPasscode={handleConnectWithPasscode}
-            onUpdatePassphrase={(passphrase) => {
-              if (!activeAccount) return;
-              setSavedAccounts((prev) =>
-                prev.map((a) =>
-                  a.accountKey === activeAccount.accountKey ? { ...a, passphrase } : a
-                )
-              );
-            }}
-            onChangePin={(userId, currentPin, newPin) => {
-              const member = activeFrontendFamily.members.find((m) => m.id === userId);
-              if (!member) return '账号不存在';
-              if (member.pin !== currentPin) return '当前登录密码不正确';
-              if (newPin.trim().length < 4) return '新密码至少需要 4 位';
-              updateFamily(activeFrontendFamily.key, (fam) => ({
-                ...fam,
-                members: fam.members.map((m) => (m.id === userId ? { ...m, pin: newPin.trim() } : m)),
-              }));
-              return null;
-            }}
             onCreateRoom={(name, description) => {
               updateFamily(activeFrontendFamily.key, (fam) => ({
                 ...fam,
@@ -866,31 +843,6 @@ export default function DualUiPreview() {
                 },
               }))
             }
-            onResetPairing={() => {
-              const targetKey = activeBackendFamily.key;
-              updateFamily(targetKey, (fam) => ({
-                ...fam,
-                server: {
-                  ...fam.server,
-                  running: false,
-                  paired: false,
-                  tunnelRunning: false,
-                  registrationLocked: false,
-                },
-                members: [],
-                messages: [],
-              }));
-              setConsoleAdminByFamily((prev) => ({
-                ...prev,
-                [targetKey]: {
-                  configured: false,
-                  unlocked: false,
-                  username: activeBackendFamily.server.authorizedAdminAccount,
-                  displayName: '',
-                  error: null,
-                },
-              }));
-            }}
             onCopyToClipboard={setCopiedText}
           />
         )}

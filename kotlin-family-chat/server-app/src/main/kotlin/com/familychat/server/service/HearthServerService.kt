@@ -115,14 +115,10 @@ class HearthServerService : Service() {
                 _runtimeState.value = _runtimeState.value.copy(tunnel = tunnelState)
                 if (_runtimeState.value.running) {
                     val text = when {
-                        tunnelState.connected && !tunnelState.publicUrl.isNullOrBlank() ->
-                            "专属隧道已打通 · ${tunnelState.publicUrl}"
-                        tunnelState.running ->
-                            "正在连接专属隧道 · ${tunnelState.publicUrl ?: "HTTP/2"}"
-                        tunnelState.reconnecting ->
-                            "专属隧道断开，第 ${tunnelState.reconnectAttempt} 次自动重连中..."
-                        else ->
-                            "本地服务运行中 · 127.0.0.1:${_runtimeState.value.port}"
+                        tunnelState.connected -> "隧道连接正常"
+                        tunnelState.reconnecting || !tunnelState.error.isNullOrBlank() -> "隧道连接失败"
+                        tunnelState.running -> "隧道连接中..."
+                        else -> "隧道连接失败"
                     }
                     getSystemService(NotificationManager::class.java)?.notify(
                         NOTIFICATION_ID,
@@ -153,7 +149,7 @@ class HearthServerService : Service() {
                 val domain = intent.getStringExtra(EXTRA_TUNNEL_DOMAIN) ?: ""
                 val token = intent.getStringExtra(EXTRA_TUNNEL_TOKEN) ?: ""
                 val familyId = intent.getStringExtra(EXTRA_FAMILY_ID) ?: ""
-                startForeground(NOTIFICATION_ID, buildNotification("正在激活家庭服务与 Cloudflare 隧道..."))
+                startForeground(NOTIFICATION_ID, buildNotification("正在激活服务并连接隧道..."))
                 serviceScope.launch {
                     activateBackendFromManager(
                         phone = phone,
@@ -297,7 +293,7 @@ class HearthServerService : Service() {
 
             ACTION_START_TUNNEL -> {
                 if (!_runtimeState.value.running) {
-                    startForeground(NOTIFICATION_ID, buildNotification("正在启动家庭服务与专属隧道..."))
+                    startForeground(NOTIFICATION_ID, buildNotification("正在启动服务并连接隧道..."))
                 }
                 serviceScope.launch {
                     val configDao = db.configDao()
@@ -326,7 +322,7 @@ class HearthServerService : Service() {
                 if (_runtimeState.value.running) {
                     getSystemService(NotificationManager::class.java)?.notify(
                         NOTIFICATION_ID,
-                        buildNotification("本地服务运行中 · 隧道已关闭")
+                        buildNotification("隧道连接失败")
                     )
                 }
             }
@@ -423,12 +419,14 @@ class HearthServerService : Service() {
             }
 
             val manager = getSystemService(NotificationManager::class.java)
+            val initialTunnelText = when {
+                tunnelManager.state.value.connected -> "隧道连接正常"
+                savedToken.isNotBlank() -> "隧道连接中..."
+                else -> "隧道连接失败"
+            }
             manager.notify(
                 NOTIFICATION_ID,
-                buildNotification(
-                    if (savedDomain.isNotBlank()) "隧道运行中 · $savedDomain"
-                    else "本地服务运行中 · 127.0.0.1:$port"
-                )
+                buildNotification(initialTunnelText)
             )
         }.onFailure { err ->
             _runtimeState.value = _runtimeState.value.copy(
@@ -596,9 +594,10 @@ class HearthServerService : Service() {
             }
 
             val manager = getSystemService(NotificationManager::class.java)
+            val tunnelStatusText = if (tunnelManager.state.value.connected) "隧道连接正常" else "隧道连接中..."
             manager.notify(
                 NOTIFICATION_ID,
-                buildNotification("专属隧道已启动 · ${cleanDomain.ifBlank { cleanFamilyId }}")
+                buildNotification(tunnelStatusText)
             )
         }
     }

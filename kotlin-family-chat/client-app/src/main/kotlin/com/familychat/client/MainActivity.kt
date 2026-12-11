@@ -3,7 +3,6 @@ package com.familychat.client
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -37,9 +36,6 @@ import androidx.compose.material.icons.filled.AdminPanelSettings
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockReset
 import androidx.compose.material.icons.filled.PersonAdd
@@ -60,9 +56,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -76,7 +69,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -230,19 +222,15 @@ private fun HearthClientApp(state: ChatUiState, viewModel: ChatViewModel) {
                     state = state,
                     onConnectWithPasscode = viewModel::connectAndAuthWithPasscode,
                     onReloginSavedAccount = viewModel::reloginSavedAccount,
-                    onTestManagerHealth = viewModel::checkManagerHealth,
                     onSwitchAccount = viewModel::switchAccount,
                     onRemoveAccount = viewModel::removeSavedAccount,
-                    onCancelAddAccount = viewModel::cancelAddAccount,
-                    onResetSavedConfig = viewModel::resetConnection
+                    onCancelAddAccount = viewModel::cancelAddAccount
                 )
 
                 ClientRoute.ROOMS -> RoomsScreen(
                     state = state,
                     onOpenRoom = viewModel::openRoom,
                     onCreateRoom = viewModel::createRoom,
-                    onChangePin = viewModel::changePin,
-                    onUpdatePassphrase = viewModel::updateFamilyPassphrase,
                     onOpenAdminConsole = viewModel::openAdminConsole,
                     onSwitchAccount = viewModel::switchAccount,
                     onReloginSavedAccount = viewModel::reloginSavedAccount,
@@ -266,7 +254,6 @@ private fun HearthClientApp(state: ChatUiState, viewModel: ChatViewModel) {
                 ClientRoute.CHAT -> ChatScreen(
                     state = state,
                     onBack = viewModel::backToRooms,
-                    onUpdatePassphrase = viewModel::updateFamilyPassphrase,
                     onSend = viewModel::sendMessage
                 )
             }
@@ -280,22 +267,16 @@ private fun ConnectScreen(
     state: ChatUiState,
     onConnectWithPasscode: (String, String, String, String, String) -> Unit,
     onReloginSavedAccount: (SavedFamilyAccount, String) -> Unit,
-    onTestManagerHealth: (String) -> Unit,
     onSwitchAccount: (String) -> Unit,
     onRemoveAccount: (String) -> Unit,
-    onCancelAddAccount: () -> Unit,
-    onResetSavedConfig: () -> Unit
+    onCancelAddAccount: () -> Unit
 ) {
-    var managerUrl by remember(state.managerUrl) {
-        mutableStateOf(state.managerUrl.ifBlank { HearthProtocol.DEFAULT_MANAGER_URL })
-    }
+    val managerUrl = state.managerUrl.ifBlank { HearthProtocol.DEFAULT_MANAGER_URL }
     var phone by remember(state.addingAccount) { mutableStateOf("") }
     var passcode by remember(state.addingAccount) { mutableStateOf("") }
     var displayName by remember(state.addingAccount) { mutableStateOf("") }
     var password by remember(state.addingAccount) { mutableStateOf("") }
-    var showAdvanced by remember { mutableStateOf(false) }
     var localError by remember { mutableStateOf<String?>(null) }
-    var showResetAllConfirm by remember { mutableStateOf(false) }
     var reloginTarget by remember { mutableStateOf<SavedFamilyAccount?>(null) }
     var reloginPassword by remember { mutableStateOf("") }
 
@@ -508,70 +489,6 @@ private fun ConnectScreen(
                             Text("验证口令码并进入家庭", fontWeight = FontWeight.SemiBold)
                         }
                     }
-
-                    HorizontalDivider(color = HearthBorder)
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { showAdvanced = !showAdvanced }
-                            .padding(vertical = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "管理端地址与连通测试",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = HearthMuted
-                        )
-                        Icon(
-                            imageVector = if (showAdvanced) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                            contentDescription = null,
-                            tint = HearthMuted
-                        )
-                    }
-
-                    AnimatedVisibility(visible = showAdvanced) {
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            HearthField(
-                                value = managerUrl,
-                                onValueChange = { managerUrl = it },
-                                label = "管理端地址",
-                                monospace = true
-                            )
-                            OutlinedButton(
-                                onClick = { onTestManagerHealth(managerUrl) },
-                                enabled = !state.loading,
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(44.dp)
-                            ) {
-                                Text("检测管理端状态")
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (state.serverUrl.isNotBlank() || state.savedAccounts.isNotEmpty()) {
-                item {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.Center
-                    ) {
-                        TextButton(
-                            onClick = { showResetAllConfirm = true },
-                            enabled = !state.loading
-                        ) {
-                            Text(
-                                "清除本机保存的全部家庭账号",
-                                color = MaterialTheme.colorScheme.error,
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                        }
-                    }
                 }
             }
         }
@@ -582,7 +499,7 @@ private fun ConnectScreen(
             onDismissRequest = { reloginTarget = null },
             title = {
                 Text(
-                    text = "重新登录 ${target.familyName.ifBlank { target.serverUrl }}",
+                    text = "重新登录 ${target.familyName.ifBlank { "家庭账号" }}",
                     fontWeight = FontWeight.Bold
                 )
             },
@@ -617,31 +534,6 @@ private fun ConnectScreen(
             }
         )
     }
-
-    if (showResetAllConfirm) {
-        AlertDialog(
-            onDismissRequest = { showResetAllConfirm = false },
-            title = { Text("清除全部已保存家庭？") },
-            text = {
-                Text(
-                    text = "此操作会清除本机保存的全部 ${state.savedAccounts.size} 个家庭账号、连接域名与本地会话密钥，确定继续吗？",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = HearthMuted
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showResetAllConfirm = false
-                        onResetSavedConfig()
-                    }
-                ) { Text("确认清除", color = MaterialTheme.colorScheme.error) }
-            },
-            dismissButton = {
-                TextButton(onClick = { showResetAllConfirm = false }) { Text("取消") }
-            }
-        )
-    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -650,8 +542,6 @@ private fun RoomsScreen(
     state: ChatUiState,
     onOpenRoom: (RoomDto) -> Unit,
     onCreateRoom: (String, String) -> Unit,
-    onChangePin: (String, String) -> Unit,
-    onUpdatePassphrase: (String) -> Unit,
     onOpenAdminConsole: () -> Unit,
     onSwitchAccount: (String) -> Unit,
     onReloginSavedAccount: (SavedFamilyAccount, String) -> Unit,
@@ -660,7 +550,6 @@ private fun RoomsScreen(
     onLogout: () -> Unit
 ) {
     var showCreateDialog by remember { mutableStateOf(false) }
-    var showSecurityDialog by remember { mutableStateOf(false) }
     var showAccountSwitcherDialog by remember { mutableStateOf(false) }
     var reloginTarget by remember { mutableStateOf<SavedFamilyAccount?>(null) }
     var reloginPassword by remember { mutableStateOf("") }
@@ -725,9 +614,6 @@ private fun RoomsScreen(
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Text("授权", style = MaterialTheme.typography.labelLarge)
                                 }
-                            }
-                            IconButton(onClick = { showSecurityDialog = true }) {
-                                Icon(Icons.Default.Key, contentDescription = "修改密码与安全设置")
                             }
                             IconButton(onClick = onLogout) {
                                 Icon(Icons.AutoMirrored.Filled.ExitToApp, contentDescription = "退出当前登录")
@@ -856,85 +742,6 @@ private fun RoomsScreen(
         }
     }
 
-    if (showSecurityDialog) {
-        var securityTab by remember { mutableIntStateOf(0) }
-        var currentPin by remember { mutableStateOf("") }
-        var newPin by remember { mutableStateOf("") }
-        var newPassphrase by remember(state.familyPassphrase) { mutableStateOf(state.familyPassphrase) }
-        AlertDialog(
-            onDismissRequest = { showSecurityDialog = false },
-            title = { Text("账号安全设置", fontWeight = FontWeight.Bold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                        SegmentedButton(
-                            selected = securityTab == 0,
-                            onClick = { securityTab = 0 },
-                            shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2)
-                        ) { Text("修改登录密码") }
-                        SegmentedButton(
-                            selected = securityTab == 1,
-                            onClick = { securityTab = 1 },
-                            shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2)
-                        ) { Text("端到端密钥") }
-                    }
-                    if (securityTab == 0) {
-                        HearthField(
-                            value = currentPin,
-                            onValueChange = { currentPin = it },
-                            label = "当前登录密码",
-                            isPassword = true
-                        )
-                        HearthField(
-                            value = newPin,
-                            onValueChange = { newPin = it },
-                            label = "新登录密码（至少 4 位）",
-                            isPassword = true
-                        )
-                    } else {
-                        Text(
-                            text = "登录时已自动从家庭后端同步密钥；仅当提示解密异常时需手动核对。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = HearthMuted
-                        )
-                        HearthField(
-                            value = newPassphrase,
-                            onValueChange = { newPassphrase = it },
-                            label = "端到端加密密钥（至少 4 位）",
-                            isPassword = true
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                if (securityTab == 0) {
-                    TextButton(
-                        onClick = {
-                            if (currentPin.isNotBlank() && newPin.length >= 4) {
-                                onChangePin(currentPin, newPin)
-                                showSecurityDialog = false
-                            }
-                        },
-                        enabled = currentPin.isNotBlank() && newPin.length >= 4
-                    ) { Text("确认修改") }
-                } else {
-                    TextButton(
-                        onClick = {
-                            if (newPassphrase.trim().length >= 4) {
-                                onUpdatePassphrase(newPassphrase)
-                                showSecurityDialog = false
-                            }
-                        },
-                        enabled = newPassphrase.trim().length >= 4
-                    ) { Text("更新密钥") }
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showSecurityDialog = false }) { Text("取消") }
-            }
-        )
-    }
-
     if (showCreateDialog) {
         var name by remember { mutableStateOf("") }
         var desc by remember { mutableStateOf("") }
@@ -1021,7 +828,7 @@ private fun RoomsScreen(
     reloginTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { reloginTarget = null },
-            title = { Text("重新登录 ${target.familyName.ifBlank { target.serverUrl }}", fontWeight = FontWeight.Bold) },
+            title = { Text("重新登录 ${target.familyName.ifBlank { "家庭账号" }}", fontWeight = FontWeight.Bold) },
             text = {
                 HearthField(
                     value = reloginPassword,
@@ -1056,9 +863,10 @@ private fun SavedAccountRow(
     onSelect: () -> Unit,
     onRemove: () -> Unit
 ) {
-    val familyTitle = account.familyName.ifBlank {
-        account.expectedFamilyId.ifBlank { account.serverUrl }
+    val cleanFamilyName = account.familyName.trim().takeUnless {
+        it.isBlank() || it == account.serverUrl || it.startsWith("http://") || it.startsWith("https://")
     }
+    val familyTitle = cleanFamilyName ?: account.expectedFamilyId.ifBlank { "家庭账号" }
     val memberLabel = buildString {
         append(account.displayName.ifBlank { account.phone.ifBlank { "待登录" } })
         if (account.isAdmin) append(" · 管理员") else if (account.roleLabel.isNotBlank()) append(" · ${account.roleLabel}")
@@ -1589,11 +1397,9 @@ private fun AdminConsoleScreen(
 private fun ChatScreen(
     state: ChatUiState,
     onBack: () -> Unit,
-    onUpdatePassphrase: (String) -> Unit,
     onSend: (String) -> Unit
 ) {
     var draft by remember { mutableStateOf("") }
-    var showPassphraseDialog by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val myUserId = state.currentUser?.id
     val hasDecryptError = state.messages.any { it.decryptFailed }
@@ -1630,11 +1436,6 @@ private fun ChatScreen(
                                     color = HearthMuted
                                 )
                             }
-                        },
-                        actions = {
-                            IconButton(onClick = { showPassphraseDialog = true }) {
-                                Icon(Icons.Default.Key, contentDescription = "端到端密钥设置")
-                            }
                         }
                     )
                     HorizontalDivider(color = HearthBorder)
@@ -1650,28 +1451,14 @@ private fun ChatScreen(
             if (hasDecryptError) {
                 Surface(
                     color = Color(0xFFFFFBEB),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { showPassphraseDialog = true }
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "部分历史消息无法解密，点击核对本机加密密钥。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFF92400E),
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = "核对密钥",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = Color(0xFFB45309)
-                        )
-                    }
+                    Text(
+                        text = "部分历史消息无法解密",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFF92400E),
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                    )
                 }
                 HorizontalDivider(color = Color(0xFFFDE68A))
             }
@@ -1740,43 +1527,6 @@ private fun ChatScreen(
                 }
             }
         }
-    }
-
-    if (showPassphraseDialog) {
-        var newPassphrase by remember(state.familyPassphrase) { mutableStateOf(state.familyPassphrase) }
-        AlertDialog(
-            onDismissRequest = { showPassphraseDialog = false },
-            title = { Text("端到端加密密钥", fontWeight = FontWeight.Bold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = "登录时系统已自动同步密钥，仅在异常解密失败时才需手动核对更新。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = HearthMuted
-                    )
-                    HearthField(
-                        value = newPassphrase,
-                        onValueChange = { newPassphrase = it },
-                        label = "端到端加密密钥",
-                        isPassword = true
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        if (newPassphrase.trim().length >= 4) {
-                            onUpdatePassphrase(newPassphrase)
-                            showPassphraseDialog = false
-                        }
-                    },
-                    enabled = newPassphrase.trim().length >= 4
-                ) { Text("保存并解密") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showPassphraseDialog = false }) { Text("取消") }
-            }
-        )
     }
 }
 
