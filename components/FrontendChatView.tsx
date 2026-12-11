@@ -113,7 +113,6 @@ interface FrontendChatViewProps {
   latestAuthorizedEntry: AuthorizedPhoneEntry | null;
   onSwitchSavedAccount: (accountKey: string) => void;
   onReloginSavedAccount: (accountKey: string, password: string) => string | null;
-  onRemoveSavedAccount: (accountKey: string) => void;
   onLogoutCurrentAccount: () => void;
   onConnectWithPasscode: (params: {
     managerUrl: string;
@@ -127,7 +126,6 @@ interface FrontendChatViewProps {
   onAuthorizePhone: (phone: string, note: string) => { ok: true; entry: AuthorizedPhoneEntry } | { ok: false; error: string };
   onResyncPhone: (phone: string) => void;
   onRevokeAuthorizedPhone: (phone: string) => void;
-  onToggleRegistrationLock: (locked: boolean) => void;
   onAdminResetMemberPin: (memberId: string, newPin: string) => void;
   onAdminRemoveMember: (memberId: string) => void;
   onCopyToClipboard: (text: string) => void;
@@ -150,6 +148,41 @@ function formatTime(ts: number, hydrated: boolean): string {
   return `${hh}:${mm}`;
 }
 
+function isDomainOrUuidLabel(value: string, serverUrl: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return true;
+  const host = serverUrl
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .split('/')[0]
+    .split(':')[0];
+  if (host && trimmed.toLowerCase() === host.toLowerCase()) return true;
+  if (trimmed.includes('://') || trimmed.includes('.')) return true;
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(trimmed);
+}
+
+function orderedAccountNumber(accountKey: string, savedAccounts: SavedFrontendAccount[]): number {
+  const ordered = [...savedAccounts].sort((a, b) => a.accountKey.localeCompare(b.accountKey));
+  const idx = ordered.findIndex((a) => a.accountKey === accountKey);
+  return idx >= 0 ? idx + 1 : 1;
+}
+
+function formatFamilyLabel(
+  account: SavedFrontendAccount | null,
+  savedAccounts: SavedFrontendAccount[],
+  fallbackName = '',
+  fallbackServerUrl = ''
+): string {
+  if (savedAccounts.length > 1) {
+    const active = account ?? savedAccounts[0] ?? null;
+    const num = active ? orderedAccountNumber(active.accountKey, savedAccounts) : 1;
+    return `家庭 ${num}`;
+  }
+  const rawName = (account?.familyName ?? fallbackName).trim();
+  const url = account?.serverUrl ?? fallbackServerUrl;
+  return !isDomainOrUuidLabel(rawName, url) ? rawName : '我的家庭';
+}
+
 export default function FrontendChatView({
   server,
   members,
@@ -163,7 +196,6 @@ export default function FrontendChatView({
   latestAuthorizedEntry,
   onSwitchSavedAccount,
   onReloginSavedAccount,
-  onRemoveSavedAccount,
   onLogoutCurrentAccount,
   onConnectWithPasscode,
   onCreateRoom,
@@ -171,13 +203,16 @@ export default function FrontendChatView({
   onAuthorizePhone,
   onResyncPhone,
   onRevokeAuthorizedPhone,
-  onToggleRegistrationLock,
   onAdminResetMemberPin,
   onAdminRemoveMember,
   onCopyToClipboard,
 }: FrontendChatViewProps) {
   const hydrated = useIsHydrated();
   const activeAccount = savedAccounts.find((a) => a.accountKey === activeAccountKey) ?? null;
+  const orderedSavedAccounts = useMemo(
+    () => [...savedAccounts].sort((a, b) => a.accountKey.localeCompare(b.accountKey)),
+    [savedAccounts]
+  );
   const currentUser =
     activeAccount && activeAccount.loggedIn
       ? members.find((m) => m.id === currentUserId) ?? null
@@ -321,14 +356,15 @@ export default function FrontendChatView({
           </div>
 
           {/* Saved Families Sheet */}
-          {savedAccounts.length > 0 && (
+          {orderedSavedAccounts.length > 0 && (
             <div className="bg-white rounded-[20px] border border-[#E1E5E0] p-4 space-y-2">
               <div className="text-sm font-semibold text-[#111827] px-1">
-                已保存的家庭（{savedAccounts.length}）
+                已保存的家庭（{orderedSavedAccounts.length}）
               </div>
               <div className="divide-y divide-[#E1E5E0]">
-                {savedAccounts.map((acc) => {
+                {orderedSavedAccounts.map((acc) => {
                   const isCurrent = acc.accountKey === activeAccountKey && acc.loggedIn;
+                  const familyTitle = formatFamilyLabel(acc, savedAccounts);
                   return (
                     <div
                       key={acc.accountKey}
@@ -355,7 +391,7 @@ export default function FrontendChatView({
                               : 'bg-[#EEF1EE] text-[#111827]'
                           }`}
                         >
-                          {isCurrent ? <Check className="w-4 h-4" /> : acc.familyName.slice(0, 1)}
+                          {isCurrent ? <Check className="w-4 h-4" /> : familyTitle.slice(0, 1)}
                         </div>
                         <div className="min-w-0">
                           <div
@@ -363,7 +399,7 @@ export default function FrontendChatView({
                               isCurrent ? 'text-[#1D4ED8]' : 'text-[#111827] group-hover:text-[#1D4ED8]'
                             }`}
                           >
-                            {acc.familyName}
+                            {familyTitle}
                           </div>
                           <div className="text-xs text-[#5D6660] truncate">
                             {acc.displayName}
@@ -371,14 +407,6 @@ export default function FrontendChatView({
                             {!acc.loggedIn ? ' · 需密码重登' : ''}
                           </div>
                         </div>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onRemoveSavedAccount(acc.accountKey)}
-                        className="p-2 text-[#5D6660] hover:text-[#B91C1C] rounded-lg transition-colors"
-                        title="移除账号"
-                      >
-                        <Trash2 className="w-4 h-4" />
                       </button>
                     </div>
                   );
@@ -509,7 +537,7 @@ export default function FrontendChatView({
             >
               <div>
                 <h3 className="text-base font-bold text-[#111827]">
-                  重新登录 {reloginTarget.familyName}
+                  重新登录 {formatFamilyLabel(reloginTarget, savedAccounts)}
                 </h3>
                 <p className="text-xs text-[#5D6660] mt-1">
                   账号：{reloginTarget.displayName}（{reloginTarget.phone}）
@@ -583,20 +611,6 @@ export default function FrontendChatView({
         </div>
 
         <div className="max-w-3xl mx-auto p-5 space-y-5">
-          {/* Dark Obsidian Summary Banner */}
-          <div className="bg-[#111827] rounded-[20px] p-5 text-white space-y-3">
-            <div className="text-base font-bold">{server.familyName}</div>
-            <div className="text-xs font-mono text-[#93C5FD]">
-              {server.tunnelPublicUrl || 'https://1.v0v0.cc.cd'}
-            </div>
-            <div className="border-t border-[#1F2937] pt-3 flex items-center justify-between text-xs font-mono text-[#D1D5DB] tabular-nums">
-              <span>成员 {members.length}</span>
-              <span>授权 {server.authorizedPhones.length}</span>
-              <span>频道 {rooms.length}</span>
-              <span>密文 {messages.length}</span>
-            </div>
-          </div>
-
           {/* Authorization Sheet */}
           <div className="bg-white rounded-[20px] border border-[#E1E5E0] p-5 space-y-4">
             <div>
@@ -763,83 +777,57 @@ export default function FrontendChatView({
             )}
           </div>
 
-          {/* Registration Lock & Registered Members Sheet */}
-          <div className="bg-white rounded-[20px] border border-[#E1E5E0] p-5 space-y-4">
-            <div className="flex items-center justify-between gap-4">
-              <div>
-                <div className="text-sm font-semibold text-[#111827]">锁定新成员加入</div>
-                <div className="text-xs text-[#5D6660] mt-0.5">
-                  全员到齐后开启，锁定期间仅允许已注册成员登录
-                </div>
+          {/* Registered Members Sheet */}
+          {members.length > 0 && (
+            <div className="bg-white rounded-[20px] border border-[#E1E5E0] p-5 space-y-2">
+              <div className="text-sm font-semibold text-[#111827]">
+                已加入家庭成员（{members.length}）
               </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={server.registrationLocked}
-                onClick={() => onToggleRegistrationLock(!server.registrationLocked)}
-                className={`w-11 h-6 rounded-full transition-colors p-0.5 shrink-0 ${
-                  server.registrationLocked ? 'bg-[#1D4ED8]' : 'bg-[#D1D5DB]'
-                }`}
-              >
-                <span
-                  className={`block w-5 h-5 rounded-full bg-white transition-transform ${
-                    server.registrationLocked ? 'translate-x-5' : 'translate-x-0'
-                  }`}
-                />
-              </button>
-            </div>
-
-            {members.length > 0 && (
-              <div className="border-t border-[#E1E5E0] pt-4 space-y-2">
-                <div className="text-sm font-semibold text-[#111827]">
-                  已加入家庭成员（{members.length}）
-                </div>
-                <div className="divide-y divide-[#E1E5E0]">
-                  {members.map((member) => {
-                    const isSelf = member.id === currentUser?.id;
-                    return (
-                      <div key={member.id} className="py-2.5 flex items-center justify-between gap-3">
-                        <div className="min-w-0">
-                          <div className="text-sm font-medium text-[#111827]">
-                            {member.displayName}
-                            {member.isAdmin ? ' · 管理员' : ''}
-                          </div>
-                          <div className="text-xs text-[#5D6660]">
-                            {member.roleLabel}
-                            {member.phone ? ` · ${member.phone}` : ''}
-                            {member.online ? ' · 在线' : ' · 离线'}
-                          </div>
+              <div className="divide-y divide-[#E1E5E0]">
+                {members.map((member) => {
+                  const isSelf = member.id === currentUser?.id;
+                  return (
+                    <div key={member.id} className="py-2.5 flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="text-sm font-medium text-[#111827]">
+                          {member.displayName}
+                          {member.isAdmin ? ' · 管理员' : ''}
                         </div>
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setResetPinTarget(member);
-                              setResetPinValue('');
-                            }}
-                            className="p-2 text-[#5D6660] hover:text-[#1D4ED8] rounded-lg"
-                            title="重置登录密码"
-                          >
-                            <RotateCcw className="w-4 h-4" />
-                          </button>
-                          {!isSelf && !member.isAdmin && (
-                            <button
-                              type="button"
-                              onClick={() => onAdminRemoveMember(member.id)}
-                              className="p-2 text-[#B91C1C] hover:bg-[#FEE2E2] rounded-lg"
-                              title="移除成员"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          )}
+                        <div className="text-xs text-[#5D6660]">
+                          {member.roleLabel}
+                          {member.phone ? ` · ${member.phone}` : ''}
+                          {member.online ? ' · 在线' : ' · 离线'}
                         </div>
                       </div>
-                    );
-                  })}
-                </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setResetPinTarget(member);
+                            setResetPinValue('');
+                          }}
+                          className="p-2 text-[#5D6660] hover:text-[#1D4ED8] rounded-lg"
+                          title="重置登录密码"
+                        >
+                          <RotateCcw className="w-4 h-4" />
+                        </button>
+                        {!isSelf && !member.isAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => onAdminRemoveMember(member.id)}
+                            className="p-2 text-[#B91C1C] hover:bg-[#FEE2E2] rounded-lg"
+                            title="移除成员"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
-            )}
-          </div>
+            </div>
+          )}
         </div>
 
         {/* Reset Pin Modal */}
@@ -898,7 +886,14 @@ export default function FrontendChatView({
             >
               <div className="flex items-center gap-1.5">
                 <span className="text-sm font-bold text-[#111827] truncate group-hover:text-[#1D4ED8]">
-                  {server.familyName}
+                  {savedAccounts.length > 1
+                    ? `家庭 ${activeAccount ? orderedAccountNumber(activeAccount.accountKey, savedAccounts) : 1}（${savedAccounts.length}）`
+                    : formatFamilyLabel(
+                        activeAccount,
+                        savedAccounts,
+                        server.familyName,
+                        server.tunnelPublicUrl ?? ''
+                      )}
                 </span>
                 <ArrowLeftRight className="w-3.5 h-3.5 text-[#5D6660] shrink-0" />
               </div>
@@ -1108,8 +1103,9 @@ export default function FrontendChatView({
           <div className="w-full max-w-sm bg-white rounded-[20px] border border-[#E1E5E0] p-5 space-y-4">
             <h3 className="text-base font-bold text-[#111827]">切换家庭与账号</h3>
             <div className="divide-y divide-[#E1E5E0]">
-              {savedAccounts.map((acc) => {
+              {orderedSavedAccounts.map((acc) => {
                 const isCurrent = acc.accountKey === activeAccountKey && acc.loggedIn;
+                const familyTitle = formatFamilyLabel(acc, savedAccounts);
                 return (
                   <div key={acc.accountKey} className="py-2.5 flex items-center justify-between gap-2">
                     <button
@@ -1126,7 +1122,7 @@ export default function FrontendChatView({
                       className="flex-1 text-left"
                     >
                       <div className={`text-sm font-semibold ${isCurrent ? 'text-[#1D4ED8]' : 'text-[#111827]'}`}>
-                        {acc.familyName}
+                        {familyTitle}
                       </div>
                       <div className="text-xs text-[#5D6660]">
                         {acc.displayName}

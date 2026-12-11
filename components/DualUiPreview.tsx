@@ -598,13 +598,6 @@ export default function DualUiPreview() {
               setActiveAccountKey(accountKey);
               return null;
             }}
-            onRemoveSavedAccount={(accountKey) => {
-              const next = savedAccounts.filter((a) => a.accountKey !== accountKey);
-              setSavedAccounts(next);
-              if (accountKey === activeAccountKey) {
-                setActiveAccountKey(next[0]?.accountKey ?? '');
-              }
-            }}
             onLogoutCurrentAccount={() => {
               if (!activeAccount) return;
               setSavedAccounts((prev) =>
@@ -667,12 +660,6 @@ export default function DualUiPreview() {
             }}
             onRevokeAuthorizedPhone={(phone) =>
               handleRevokePhone(activeFrontendFamily.key, phone)
-            }
-            onToggleRegistrationLock={(locked) =>
-              updateFamily(activeFrontendFamily.key, (fam) => ({
-                ...fam,
-                server: { ...fam.server, registrationLocked: locked },
-              }))
             }
             onAdminResetMemberPin={(memberId, newPin) =>
               updateFamily(activeFrontendFamily.key, (fam) => ({

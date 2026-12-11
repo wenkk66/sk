@@ -59,7 +59,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -108,6 +107,45 @@ private val HearthMuted = Color(0xFF5D6660)
 private val HearthAccent = Color(0xFF1D4ED8)
 private val HearthAccentSoft = Color(0xFFE8EFFD)
 private val HearthDarkHero = Color(0xFF111827)
+
+private fun isDomainOrUuidLabel(value: String, serverUrl: String): Boolean {
+    val trimmed = value.trim()
+    if (trimmed.isBlank()) return true
+    val host = serverUrl.trim()
+        .removePrefix("https://")
+        .removePrefix("http://")
+        .substringBefore("/")
+        .substringBefore(":")
+    if (host.isNotBlank() && trimmed.equals(host, ignoreCase = true)) return true
+    if (trimmed.contains("://") || trimmed.contains(".")) return true
+    val uuidRegex = Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+    return uuidRegex.matches(trimmed)
+}
+
+private fun orderedAccountNumber(
+    accountKey: String,
+    savedAccounts: List<SavedFamilyAccount>
+): Int {
+    val ordered = savedAccounts.sortedBy { it.accountKey }
+    val idx = ordered.indexOfFirst { it.accountKey == accountKey }
+    return if (idx >= 0) idx + 1 else 1
+}
+
+private fun formatFamilyLabel(
+    account: SavedFamilyAccount?,
+    savedAccounts: List<SavedFamilyAccount>,
+    fallbackName: String = "",
+    fallbackServerUrl: String = ""
+): String {
+    if (savedAccounts.size > 1) {
+        val active = account ?: savedAccounts.firstOrNull()
+        val num = if (active != null) orderedAccountNumber(active.accountKey, savedAccounts) else 1
+        return "家庭 $num"
+    }
+    val rawName = (account?.familyName ?: fallbackName).trim()
+    val url = account?.serverUrl ?: fallbackServerUrl
+    return if (!isDomainOrUuidLabel(rawName, url)) rawName else "我的家庭"
+}
 
 private val ClientColorScheme = lightColorScheme(
     primary = HearthAccent,
@@ -223,7 +261,6 @@ private fun HearthClientApp(state: ChatUiState, viewModel: ChatViewModel) {
                     onConnectWithPasscode = viewModel::connectAndAuthWithPasscode,
                     onReloginSavedAccount = viewModel::reloginSavedAccount,
                     onSwitchAccount = viewModel::switchAccount,
-                    onRemoveAccount = viewModel::removeSavedAccount,
                     onCancelAddAccount = viewModel::cancelAddAccount
                 )
 
@@ -235,7 +272,6 @@ private fun HearthClientApp(state: ChatUiState, viewModel: ChatViewModel) {
                     onSwitchAccount = viewModel::switchAccount,
                     onReloginSavedAccount = viewModel::reloginSavedAccount,
                     onStartAddAccount = viewModel::startAddAccount,
-                    onRemoveAccount = viewModel::removeSavedAccount,
                     onLogout = viewModel::logout
                 )
 
@@ -246,7 +282,6 @@ private fun HearthClientApp(state: ChatUiState, viewModel: ChatViewModel) {
                     onAuthorizePhone = viewModel::authorizePhone,
                     onResyncPhone = viewModel::resyncAuthorizedPhone,
                     onRevokeAuthorizedPhone = viewModel::revokeAuthorizedPhone,
-                    onToggleLock = viewModel::toggleRegistrationLock,
                     onResetMemberPin = viewModel::adminResetPin,
                     onRemoveMember = viewModel::adminRemoveMember
                 )
@@ -268,7 +303,6 @@ private fun ConnectScreen(
     onConnectWithPasscode: (String, String, String, String, String) -> Unit,
     onReloginSavedAccount: (SavedFamilyAccount, String) -> Unit,
     onSwitchAccount: (String) -> Unit,
-    onRemoveAccount: (String) -> Unit,
     onCancelAddAccount: () -> Unit
 ) {
     val managerUrl = state.managerUrl.ifBlank { HearthProtocol.DEFAULT_MANAGER_URL }
@@ -347,18 +381,20 @@ private fun ConnectScreen(
             }
 
             if (state.savedAccounts.isNotEmpty()) {
+                val orderedAccounts = state.savedAccounts.sortedBy { it.accountKey }
                 item {
                     HearthSheet(contentPadding = PaddingValues(16.dp)) {
                         Text(
-                            text = "已保存的家庭（${state.savedAccounts.size}）",
+                            text = "已保存的家庭（${orderedAccounts.size}）",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = HearthInk
                         )
                         Column {
-                            state.savedAccounts.forEachIndexed { idx, account ->
+                            orderedAccounts.forEachIndexed { idx, account ->
                                 SavedAccountRow(
                                     account = account,
+                                    familyTitle = formatFamilyLabel(account, state.savedAccounts),
                                     isCurrent = account.accountKey == state.activeAccountKey && account.token.isNotBlank(),
                                     enabled = !state.loading,
                                     onSelect = {
@@ -370,10 +406,9 @@ private fun ConnectScreen(
                                             reloginPassword = ""
                                             reloginTarget = account
                                         }
-                                    },
-                                    onRemove = { onRemoveAccount(account.accountKey) }
+                                    }
                                 )
-                                if (idx < state.savedAccounts.lastIndex) {
+                                if (idx < orderedAccounts.lastIndex) {
                                     HorizontalDivider(color = HearthBorder)
                                 }
                             }
@@ -499,7 +534,7 @@ private fun ConnectScreen(
             onDismissRequest = { reloginTarget = null },
             title = {
                 Text(
-                    text = "重新登录 ${target.familyName.ifBlank { "家庭账号" }}",
+                    text = "重新登录 ${formatFamilyLabel(target, state.savedAccounts)}",
                     fontWeight = FontWeight.Bold
                 )
             },
@@ -546,7 +581,6 @@ private fun RoomsScreen(
     onSwitchAccount: (String) -> Unit,
     onReloginSavedAccount: (SavedFamilyAccount, String) -> Unit,
     onStartAddAccount: () -> Unit,
-    onRemoveAccount: (String) -> Unit,
     onLogout: () -> Unit
 ) {
     var showCreateDialog by remember { mutableStateOf(false) }
@@ -554,6 +588,20 @@ private fun RoomsScreen(
     var reloginTarget by remember { mutableStateOf<SavedFamilyAccount?>(null) }
     var reloginPassword by remember { mutableStateOf("") }
     val isAdmin = state.currentUser?.isAdmin == true
+    val activeAccount = state.savedAccounts.firstOrNull { it.accountKey == state.activeAccountKey }
+    val topBarTitle = if (state.savedAccounts.size > 1) {
+        val num = if (activeAccount != null) {
+            orderedAccountNumber(activeAccount.accountKey, state.savedAccounts)
+        } else 1
+        "家庭 $num（${state.savedAccounts.size}）"
+    } else {
+        formatFamilyLabel(
+            account = activeAccount,
+            savedAccounts = state.savedAccounts,
+            fallbackName = state.serverInfo?.familyName.orEmpty(),
+            fallbackServerUrl = state.serverUrl
+        )
+    }
 
     Scaffold(
         containerColor = HearthCanvas,
@@ -574,7 +622,7 @@ private fun RoomsScreen(
                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
                                     Text(
-                                        text = state.serverInfo?.familyName ?: "家庭频道",
+                                        text = topBarTitle,
                                         style = MaterialTheme.typography.titleMedium,
                                         fontWeight = FontWeight.Bold,
                                         maxLines = 1,
@@ -772,21 +820,23 @@ private fun RoomsScreen(
     }
 
     if (showAccountSwitcherDialog) {
+        val orderedAccounts = state.savedAccounts.sortedBy { it.accountKey }
         AlertDialog(
             onDismissRequest = { showAccountSwitcherDialog = false },
             title = { Text("切换家庭与账号", fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (state.savedAccounts.isEmpty()) {
+                    if (orderedAccounts.isEmpty()) {
                         Text(
                             text = "暂无其他已保存的家庭账号",
                             style = MaterialTheme.typography.bodySmall,
                             color = HearthMuted
                         )
                     } else {
-                        state.savedAccounts.forEachIndexed { idx, account ->
+                        orderedAccounts.forEachIndexed { idx, account ->
                             SavedAccountRow(
                                 account = account,
+                                familyTitle = formatFamilyLabel(account, state.savedAccounts),
                                 isCurrent = account.accountKey == state.activeAccountKey,
                                 enabled = !state.loading,
                                 onSelect = {
@@ -797,10 +847,9 @@ private fun RoomsScreen(
                                         reloginPassword = ""
                                         reloginTarget = account
                                     }
-                                },
-                                onRemove = { onRemoveAccount(account.accountKey) }
+                                }
                             )
-                            if (idx < state.savedAccounts.lastIndex) {
+                            if (idx < orderedAccounts.lastIndex) {
                                 HorizontalDivider(color = HearthBorder)
                             }
                         }
@@ -828,7 +877,7 @@ private fun RoomsScreen(
     reloginTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { reloginTarget = null },
-            title = { Text("重新登录 ${target.familyName.ifBlank { "家庭账号" }}", fontWeight = FontWeight.Bold) },
+            title = { Text("重新登录 ${formatFamilyLabel(target, state.savedAccounts)}", fontWeight = FontWeight.Bold) },
             text = {
                 HearthField(
                     value = reloginPassword,
@@ -858,15 +907,11 @@ private fun RoomsScreen(
 @Composable
 private fun SavedAccountRow(
     account: SavedFamilyAccount,
+    familyTitle: String,
     isCurrent: Boolean,
     enabled: Boolean,
-    onSelect: () -> Unit,
-    onRemove: () -> Unit
+    onSelect: () -> Unit
 ) {
-    val cleanFamilyName = account.familyName.trim().takeUnless {
-        it.isBlank() || it == account.serverUrl || it.startsWith("http://") || it.startsWith("https://")
-    }
-    val familyTitle = cleanFamilyName ?: account.expectedFamilyId.ifBlank { "家庭账号" }
     val memberLabel = buildString {
         append(account.displayName.ifBlank { account.phone.ifBlank { "待登录" } })
         if (account.isAdmin) append(" · 管理员") else if (account.roleLabel.isNotBlank()) append(" · ${account.roleLabel}")
@@ -920,13 +965,6 @@ private fun SavedAccountRow(
                 overflow = TextOverflow.Ellipsis
             )
         }
-        IconButton(onClick = onRemove, enabled = enabled) {
-            Icon(
-                imageVector = Icons.Default.Delete,
-                contentDescription = "移除账号",
-                tint = HearthMuted.copy(alpha = 0.7f)
-            )
-        }
     }
 }
 
@@ -939,7 +977,6 @@ private fun AdminConsoleScreen(
     onAuthorizePhone: (String, String) -> Unit,
     onResyncPhone: (String) -> Unit,
     onRevokeAuthorizedPhone: (String) -> Unit,
-    onToggleLock: (Boolean) -> Unit,
     onResetMemberPin: (String, String) -> Unit,
     onRemoveMember: (String) -> Unit
 ) {
@@ -992,42 +1029,6 @@ private fun AdminConsoleScreen(
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
             if (overview != null) {
-                item {
-                    Surface(
-                        shape = RoundedCornerShape(20.dp),
-                        color = HearthDarkHero,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(20.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Text(
-                                text = overview.familyName,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White
-                            )
-                            Text(
-                                text = state.serverUrl,
-                                fontFamily = FontFamily.Monospace,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color(0xFF93C5FD)
-                            )
-                            HorizontalDivider(color = Color(0xFF1F2937))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text("成员 ${overview.memberCount}", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, color = Color(0xFFD1D5DB))
-                                Text("授权 ${overview.authorizedPhones.size}", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, color = Color(0xFFD1D5DB))
-                                Text("频道 ${overview.roomCount}", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, color = Color(0xFFD1D5DB))
-                                Text("密文 ${overview.messageCount}", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, color = Color(0xFFD1D5DB))
-                            }
-                        }
-                    }
-                }
-
                 item {
                     HearthSheet {
                         Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -1236,30 +1237,9 @@ private fun AdminConsoleScreen(
                     }
                 }
 
-                item {
-                    HearthSheet {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text("锁定新成员加入", fontWeight = FontWeight.SemiBold, color = HearthInk)
-                                Text(
-                                    text = "全员到齐后开启，锁定期间仅允许已注册成员登录",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = HearthMuted
-                                )
-                            }
-                            Switch(
-                                checked = overview.registrationLocked,
-                                onCheckedChange = onToggleLock,
-                                enabled = !state.loading
-                            )
-                        }
-
-                        if (state.members.isNotEmpty()) {
-                            HorizontalDivider(color = HearthBorder)
+                if (state.members.isNotEmpty()) {
+                    item {
+                        HearthSheet {
                             Text(
                                 text = "已加入家庭成员（${state.members.size}）",
                                 style = MaterialTheme.typography.titleSmall,
