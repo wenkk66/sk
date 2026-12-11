@@ -1,0 +1,8 @@
+{
+  "name": "Remix Remix Remix HearthChat Kotlin Studio",
+  "description": "前后端分离的 Kotlin 家庭私密聊天双 APK 工程与 GitHub Actions 自动打包工作流工作台",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,540 @@
+name: Build HearthChat Dual APKs (Frontend + Backend)
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      bump_type:
+        description: '自动版本递增方式 (patch / minor / major)'
+        required: false
+        default: 'patch'
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+      custom_version:
+        description: '可选：手动指定版本号（如 2.0.0，留空则自动叠加）'
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare-version:
+    name: Resolve & Auto-Bump Version
+    runs-on: ubuntu-latest
+    outputs:
+      version_name: ${{ steps.calc.outputs.version_name }}
+      version_code: ${{ steps.calc.outputs.version_code }}
+      tag_name: ${{ steps.calc.outputs.tag_name }}
+      should_release: ${{ steps.calc.outputs.should_release }}
+    steps:
+      - name: Checkout repository with tags
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Calculate Next Version Name & Version Code
+        id: calc
+        env:
+          INPUT_BUMP_TYPE: ${{ inputs.bump_type }}
+          INPUT_CUSTOM_VERSION: ${{ inputs.custom_version }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          git fetch --tags --force >/dev/null 2>&1 || true
+
+          BASE_VER=$(grep -Eo '"[0-9]+\.[0-9]+\.[0-9]+"' client-app/build.gradle.kts | head -n 1 | tr -d '"' || true)
+          BASE_VER="${BASE_VER:-1.3.0}"
+
+          LATEST_TAG=$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sed 's/^v//' | sort -V | tail -n 1 || true)
+          if [ -n "$LATEST_TAG" ]; then
+            CURRENT_VER=$(printf '%s\n%s\n' "$BASE_VER" "$LATEST_TAG" | sort -V | tail -n 1)
+          else
+            CURRENT_VER="$BASE_VER"
+          fi
+
+          IFS='.' read -r CUR_MAJOR CUR_MINOR CUR_PATCH <<< "$CURRENT_VER"
+
+          parse_semver_code() {
+            local ver="$1"
+            if [[ "$ver" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+              local maj=$((10#${BASH_REMATCH[1]}))
+              local min=$((10#${BASH_REMATCH[2]}))
+              local pat=$((10#${BASH_REMATCH[3]}))
+              echo $((maj * 100000 + min * 1000 + pat))
+            else
+              echo $((103000 + ${RUN_NUMBER:-1}))
+            fi
+          }
+
+          if [ "$REF_TYPE" = "tag" ] && [[ "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            VERSION_NAME="${REF_NAME#v}"
+            TAG_NAME="$REF_NAME"
+            VERSION_CODE=$(parse_semver_code "$VERSION_NAME")
+            SHOULD_RELEASE="true"
+          elif [ -n "${INPUT_CUSTOM_VERSION:-}" ]; then
+            CLEAN_CUSTOM="${INPUT_CUSTOM_VERSION#v}"
+            if ! [[ "$CLEAN_CUSTOM" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Invalid custom_version: $INPUT_CUSTOM_VERSION (expected X.Y.Z)" >&2
+              exit 1
+            fi
+            VERSION_NAME="$CLEAN_CUSTOM"
+            TAG_NAME="v${VERSION_NAME}"
+            VERSION_CODE=$(parse_semver_code "$VERSION_NAME")
+            SHOULD_RELEASE="true"
+          elif [ "$EVENT_NAME" = "pull_request" ]; then
+            NEXT_PATCH=$((10#$CUR_PATCH + 1))
+            VERSION_NAME="${CUR_MAJOR}.${CUR_MINOR}.${NEXT_PATCH}-pr.${RUN_NUMBER}"
+            VERSION_CODE=$((10#$CUR_MAJOR * 100000 + 10#$CUR_MINOR * 1000 + NEXT_PATCH))
+            TAG_NAME="v${CUR_MAJOR}.${CUR_MINOR}.${NEXT_PATCH}"
+            SHOULD_RELEASE="false"
+          else
+            BUMP_TYPE="${INPUT_BUMP_TYPE:-patch}"
+            case "$BUMP_TYPE" in
+              major)
+                NEXT_MAJOR=$((10#$CUR_MAJOR + 1))
+                NEXT_MINOR=0
+                NEXT_PATCH=0
+                ;;
+              minor)
+                NEXT_MAJOR=$((10#$CUR_MAJOR))
+                NEXT_MINOR=$((10#$CUR_MINOR + 1))
+                NEXT_PATCH=0
+                ;;
+              *)
+                NEXT_MAJOR=$((10#$CUR_MAJOR))
+                NEXT_MINOR=$((10#$CUR_MINOR))
+                NEXT_PATCH=$((10#$CUR_PATCH + 1))
+                ;;
+            esac
+
+            NEXT_VER="${NEXT_MAJOR}.${NEXT_MINOR}.${NEXT_PATCH}"
+            while git rev-parse -q --verify "refs/tags/v${NEXT_VER}" >/dev/null 2>&1; do
+              NEXT_PATCH=$((NEXT_PATCH + 1))
+              NEXT_VER="${NEXT_MAJOR}.${NEXT_MINOR}.${NEXT_PATCH}"
+            done
+
+            VERSION_NAME="$NEXT_VER"
+            TAG_NAME="v${NEXT_VER}"
+            VERSION_CODE=$((NEXT_MAJOR * 100000 + NEXT_MINOR * 1000 + NEXT_PATCH))
+            SHOULD_RELEASE="true"
+          fi
+
+          echo "Resolved Version: ${VERSION_NAME} (versionCode=${VERSION_CODE}, tag=${TAG_NAME}, release=${SHOULD_RELEASE})"
+          {
+            echo "version_name=${VERSION_NAME}"
+            echo "version_code=${VERSION_CODE}"
+            echo "tag_name=${TAG_NAME}"
+            echo "should_release=${SHOULD_RELEASE}"
+          } >> "$GITHUB_OUTPUT"
+
+  build-client-apk:
+    name: Build Frontend Client APK (:client-app)
+    needs: prepare-version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Ensure Android SDK 35 & Licenses
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER=$(find "$ANDROID_HOME" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)
+          fi
+          if [ -n "$SDKMANAGER" ]; then
+            set +o pipefail
+            yes | "$SDKMANAGER" --licenses >/dev/null || true
+            set -o pipefail
+            "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          fi
+
+      - name: Setup Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Cache Fallback Client CI Keystore
+        uses: actions/cache@v5
+        with:
+          path: ~/.hearthchat-ci/client-release.keystore
+          key: hearthchat-client-ci-keystore-v1
+
+      - name: Build Client Debug & Release APKs
+        env:
+          MANAGEMENT_PORTAL_URL: ${{ vars.MANAGEMENT_PORTAL_URL || secrets.MANAGEMENT_PORTAL_URL || 'https://v0v0.cc.cd' }}
+          APP_VERSION_CODE: ${{ needs.prepare-version.outputs.version_code }}
+          APP_VERSION_NAME: ${{ needs.prepare-version.outputs.version_name }}
+        run: |
+          gradle :client-app:assembleDebug :client-app:assembleRelease --no-daemon \
+            -PMANAGEMENT_PORTAL_URL="$MANAGEMENT_PORTAL_URL" \
+            -PAPP_VERSION_CODE="$APP_VERSION_CODE" \
+            -PAPP_VERSION_NAME="$APP_VERSION_NAME"
+
+      - name: Align & Sign Client Release APK (V1+V2+V3)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          trap 'rm -f secret-release.keystore client-app/build/outputs/apk/release/family-chat-client-aligned.apk' EXIT
+          UNSIGNED_APK=$(find client-app/build/outputs/apk/release -maxdepth 1 -name '*-unsigned.apk' | head -n 1 || true)
+          if [ -z "$UNSIGNED_APK" ]; then
+            UNSIGNED_APK=$(find client-app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n 1 || true)
+          fi
+          if [ -z "$UNSIGNED_APK" ]; then
+            echo "Client release APK not found" >&2
+            exit 1
+          fi
+
+          BUILD_TOOLS_DIR=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          ZIPALIGN="${BUILD_TOOLS_DIR}/zipalign"
+          APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
+          if [ ! -x "$APKSIGNER" ]; then
+            echo "apksigner not found in ANDROID_HOME/build-tools" >&2
+            exit 1
+          fi
+
+          if [ -n "${KEYSTORE_BASE64:-}" ] && [ -n "${KEYSTORE_PASSWORD:-}" ] && [ -n "${KEY_ALIAS:-}" ] && [ -n "${KEY_PASSWORD:-}" ]; then
+            echo "Signing client release APK with repository keystore secrets..."
+            echo "$KEYSTORE_BASE64" | base64 -d > secret-release.keystore
+            KS_PATH="secret-release.keystore"
+            KS_PASS="$KEYSTORE_PASSWORD"
+            KS_ALIAS="$KEY_ALIAS"
+            KS_KEY_PASS="$KEY_PASSWORD"
+          else
+            echo "Keystore secrets not configured; using cached/generated fallback CI keystore..."
+            KS_PATH="$HOME/.hearthchat-ci/client-release.keystore"
+            KS_PASS="hearthchat-ci-keystore"
+            KS_ALIAS="hearthchat"
+            KS_KEY_PASS="hearthchat-ci-keystore"
+            if [ ! -f "$KS_PATH" ]; then
+              mkdir -p "$(dirname "$KS_PATH")"
+              keytool -genkeypair \
+                -keystore "$KS_PATH" \
+                -storetype PKCS12 \
+                -alias "$KS_ALIAS" \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -storepass "$KS_PASS" \
+                -keypass "$KS_KEY_PASS" \
+                -dname "CN=HearthChat Client, OU=FamilyChat, O=HearthChat, L=Home, S=Home, C=CN"
+            fi
+          fi
+
+          ALIGNED_APK="client-app/build/outputs/apk/release/family-chat-client-aligned.apk"
+          SIGNED_APK="client-app/build/outputs/apk/release/family-chat-client-release.apk"
+          if [ -x "$ZIPALIGN" ]; then
+            "$ZIPALIGN" -p -f 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+          else
+            cp "$UNSIGNED_APK" "$ALIGNED_APK"
+          fi
+
+          export KS_PASS KS_KEY_PASS
+          "$APKSIGNER" sign \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --ks "$KS_PATH" \
+            --ks-pass "env:KS_PASS" \
+            --key-pass "env:KS_KEY_PASS" \
+            --ks-key-alias "$KS_ALIAS" \
+            --out "$SIGNED_APK" \
+            "$ALIGNED_APK"
+
+          "$APKSIGNER" verify --verbose "$SIGNED_APK"
+
+      - name: Stage & Verify Client APKs
+        env:
+          VERSION_NAME: ${{ needs.prepare-version.outputs.version_name }}
+        run: |
+          mkdir -p dist-client
+          BUILD_TOOLS_DIR=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
+
+          DEBUG_APK=$(find client-app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' | head -n 1 || true)
+          if [ -z "$DEBUG_APK" ]; then
+            echo "Client debug APK not found" >&2
+            exit 1
+          fi
+          "$APKSIGNER" verify "$DEBUG_APK"
+          cp "$DEBUG_APK" "dist-client/family-chat-client-v${VERSION_NAME}-debug.apk"
+
+          SIGNED_APK="client-app/build/outputs/apk/release/family-chat-client-release.apk"
+          if [ ! -f "$SIGNED_APK" ]; then
+            echo "Signed client release APK not found" >&2
+            exit 1
+          fi
+          "$APKSIGNER" verify "$SIGNED_APK"
+          cp "$SIGNED_APK" "dist-client/family-chat-client-v${VERSION_NAME}-release.apk"
+
+      - name: Upload Frontend Client APK Artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: family-chat-client-apk
+          path: dist-client/*.apk
+          retention-days: 30
+
+  build-server-apk:
+    name: Build Backend Server APK (:server-app)
+    needs: prepare-version
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARED_VERSION: "2025.2.1"
+      CLOUDFLARED_PATCH_REV: "android-dns-v1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Ensure Android SDK 35 & Licenses
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER=$(find "$ANDROID_HOME" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)
+          fi
+          if [ -n "$SDKMANAGER" ]; then
+            set +o pipefail
+            yes | "$SDKMANAGER" --licenses >/dev/null || true
+            set -o pipefail
+            "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          fi
+
+      - name: Setup Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Cache Fallback Server CI Keystore
+        uses: actions/cache@v5
+        with:
+          path: ~/.hearthchat-ci/server-release.keystore
+          key: hearthchat-server-ci-keystore-v1
+
+      - name: Restore Cached Android-Patched libcloudflared.so
+        id: cloudflared-cache
+        uses: actions/cache@v5
+        with:
+          path: server-app/src/main/jniLibs/arm64-v8a/libcloudflared.so
+          key: hearthchat-libcloudflared-${{ env.CLOUDFLARED_VERSION }}-${{ env.CLOUDFLARED_PATCH_REV }}-${{ hashFiles('scripts/build-cloudflared-android.sh') }}
+
+      - name: Fetch cloudflared Source
+        if: steps.cloudflared-cache.outputs.cache-hit != 'true'
+        run: |
+          rm -rf "${RUNNER_TEMP}/cloudflared-src"
+          git clone --depth 1 --branch "${CLOUDFLARED_VERSION}" https://github.com/cloudflare/cloudflared.git "${RUNNER_TEMP}/cloudflared-src"
+
+      - name: Set up Go Toolchain
+        if: steps.cloudflared-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: ${{ runner.temp }}/cloudflared-src/go.mod
+          cache: false
+
+      - name: Build Android-DNS-Patched cloudflared (linux/arm64 static)
+        if: steps.cloudflared-cache.outputs.cache-hit != 'true'
+        env:
+          CLOUDFLARED_SRC_DIR: ${{ runner.temp }}/cloudflared-src
+        run: |
+          bash scripts/build-cloudflared-android.sh server-app/src/main/jniLibs/arm64-v8a/libcloudflared.so
+
+      - name: Verify Bundled libcloudflared.so ELF Binary
+        run: |
+          chmod +x server-app/src/main/jniLibs/arm64-v8a/libcloudflared.so
+          if ! head -c 4 server-app/src/main/jniLibs/arm64-v8a/libcloudflared.so | grep -q $'\x7fELF'; then
+            echo "Built libcloudflared.so is not a valid ELF binary" >&2
+            exit 1
+          fi
+          ls -lh server-app/src/main/jniLibs/arm64-v8a/libcloudflared.so
+
+      - name: Build Server Debug & Release APKs
+        env:
+          MANAGEMENT_PORTAL_URL: ${{ vars.MANAGEMENT_PORTAL_URL || secrets.MANAGEMENT_PORTAL_URL || 'https://v0v0.cc.cd' }}
+          APP_VERSION_CODE: ${{ needs.prepare-version.outputs.version_code }}
+          APP_VERSION_NAME: ${{ needs.prepare-version.outputs.version_name }}
+        run: |
+          gradle :server-app:assembleDebug :server-app:assembleRelease --no-daemon \
+            -PMANAGEMENT_PORTAL_URL="$MANAGEMENT_PORTAL_URL" \
+            -PAPP_VERSION_CODE="$APP_VERSION_CODE" \
+            -PAPP_VERSION_NAME="$APP_VERSION_NAME"
+
+      - name: Align & Sign Server Release APK (V1+V2+V3)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          trap 'rm -f secret-release.keystore server-app/build/outputs/apk/release/family-chat-server-aligned.apk' EXIT
+          UNSIGNED_APK=$(find server-app/build/outputs/apk/release -maxdepth 1 -name '*-unsigned.apk' | head -n 1 || true)
+          if [ -z "$UNSIGNED_APK" ]; then
+            UNSIGNED_APK=$(find server-app/build/outputs/apk/release -maxdepth 1 -name '*.apk' | head -n 1 || true)
+          fi
+          if [ -z "$UNSIGNED_APK" ]; then
+            echo "Server release APK not found" >&2
+            exit 1
+          fi
+
+          BUILD_TOOLS_DIR=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          ZIPALIGN="${BUILD_TOOLS_DIR}/zipalign"
+          APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
+          if [ ! -x "$APKSIGNER" ]; then
+            echo "apksigner not found in ANDROID_HOME/build-tools" >&2
+            exit 1
+          fi
+
+          if [ -n "${KEYSTORE_BASE64:-}" ] && [ -n "${KEYSTORE_PASSWORD:-}" ] && [ -n "${KEY_ALIAS:-}" ] && [ -n "${KEY_PASSWORD:-}" ]; then
+            echo "Signing server release APK with repository keystore secrets..."
+            echo "$KEYSTORE_BASE64" | base64 -d > secret-release.keystore
+            KS_PATH="secret-release.keystore"
+            KS_PASS="$KEYSTORE_PASSWORD"
+            KS_ALIAS="$KEY_ALIAS"
+            KS_KEY_PASS="$KEY_PASSWORD"
+          else
+            echo "Keystore secrets not configured; using cached/generated fallback CI keystore..."
+            KS_PATH="$HOME/.hearthchat-ci/server-release.keystore"
+            KS_PASS="hearthchat-ci-keystore"
+            KS_ALIAS="hearthchat"
+            KS_KEY_PASS="hearthchat-ci-keystore"
+            if [ ! -f "$KS_PATH" ]; then
+              mkdir -p "$(dirname "$KS_PATH")"
+              keytool -genkeypair \
+                -keystore "$KS_PATH" \
+                -storetype PKCS12 \
+                -alias "$KS_ALIAS" \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -storepass "$KS_PASS" \
+                -keypass "$KS_KEY_PASS" \
+                -dname "CN=HearthChat Server, OU=FamilyChat, O=HearthChat, L=Home, S=Home, C=CN"
+            fi
+          fi
+
+          ALIGNED_APK="server-app/build/outputs/apk/release/family-chat-server-aligned.apk"
+          SIGNED_APK="server-app/build/outputs/apk/release/family-chat-server-release.apk"
+          if [ -x "$ZIPALIGN" ]; then
+            "$ZIPALIGN" -p -f 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+          else
+            cp "$UNSIGNED_APK" "$ALIGNED_APK"
+          fi
+
+          export KS_PASS KS_KEY_PASS
+          "$APKSIGNER" sign \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --ks "$KS_PATH" \
+            --ks-pass "env:KS_PASS" \
+            --key-pass "env:KS_KEY_PASS" \
+            --ks-key-alias "$KS_ALIAS" \
+            --out "$SIGNED_APK" \
+            "$ALIGNED_APK"
+
+          "$APKSIGNER" verify --verbose "$SIGNED_APK"
+
+      - name: Stage & Verify Server APKs
+        env:
+          VERSION_NAME: ${{ needs.prepare-version.outputs.version_name }}
+        run: |
+          mkdir -p dist-server
+          BUILD_TOOLS_DIR=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
+
+          DEBUG_APK=$(find server-app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' | head -n 1 || true)
+          if [ -z "$DEBUG_APK" ]; then
+            echo "Server debug APK not found" >&2
+            exit 1
+          fi
+          "$APKSIGNER" verify "$DEBUG_APK"
+          cp "$DEBUG_APK" "dist-server/family-chat-server-v${VERSION_NAME}-debug.apk"
+
+          SIGNED_APK="server-app/build/outputs/apk/release/family-chat-server-release.apk"
+          if [ ! -f "$SIGNED_APK" ]; then
+            echo "Signed server release APK not found" >&2
+            exit 1
+          fi
+          "$APKSIGNER" verify "$SIGNED_APK"
+          cp "$SIGNED_APK" "dist-server/family-chat-server-v${VERSION_NAME}-release.apk"
+
+      - name: Upload Backend Server APK Artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: family-chat-server-apk
+          path: dist-server/*.apk
+          retention-days: 30
+
+  publish-release:
+    name: Publish Direct APKs to GitHub Release
+    needs: [ prepare-version, build-client-apk, build-server-apk ]
+    if: needs.prepare-version.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Client APK Artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: family-chat-client-apk
+          path: release-assets
+
+      - name: Download Server APK Artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: family-chat-server-apk
+          path: release-assets
+
+      - name: Publish Direct APKs to GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.prepare-version.outputs.tag_name }}
+          target_commitish: ${{ github.sha }}
+          name: HearthChat ${{ needs.prepare-version.outputs.tag_name }}
+          generate_release_notes: true
+          files: release-assets/*.apk
+
+      - name: Write Direct APK Download Links to Summary
+        env:
+          TAG_NAME: ${{ needs.prepare-version.outputs.tag_name }}
+          VERSION_NAME: ${{ needs.prepare-version.outputs.version_name }}
+          VERSION_CODE: ${{ needs.prepare-version.outputs.version_code }}
+          REPO: ${{ github.repository }}
+        run: |
+          {
+            echo "### HearthChat ${TAG_NAME} 直接 APK 下载 (versionCode: ${VERSION_CODE})"
+            echo ""
+            echo "GitHub Actions 的 Artifacts 列表仅提供 \`.zip\` 打包下载；请直接前往下方 **Releases** 页面下载原始 \`.apk\` 安装包："
+            echo ""
+            echo "👉 https://github.com/${REPO}/releases/tag/${TAG_NAME}"
+            echo ""
+            for f in release-assets/*.apk; do
+              fname=$(basename "$f")
+              echo "- [${fname}](https://github.com/${REPO}/releases/download/${TAG_NAME}/${fname})"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

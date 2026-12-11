@@ -1,0 +1,294 @@
+================================================================================
+HearthChat 前后端双 APK 对接管理端（TunnelOps / Cloudflare）接口改造规范文档
+版本：v2.0（全口令码闭环架构 · 无二维码方案）
+默认管理端地址：https://v0v0.cc.cd
+================================================================================
+
+一、架构总览与业务闭环（请管理端对照本节理解完整链路）
+--------------------------------------------------------------------------------
+本系统包含三个角色：
+  [1] 管理端（TunnelOps，例如 https://v0v0.cc.cd）
+  [2] 家庭后端 APK（:server-app，装在家里常连 Wi-Fi 的闲置安卓手机）
+  [3] 家庭前端 APK（:client-app，管理员与所有家庭成员日常手机安装）
+
+完整 6 步闭环如下（全程无二维码、无明文局域网连接）：
+
+  第 1 步（管理端开户）：
+    管理端管理员为某个家庭开户：
+      - 绑定主管理员手机号（adminPhone，例如 13800138000）
+      - 生成 1 个 32 位随机主口令码（adminPasscode，例如 32 位大小写字母+数字）
+      - 创建专属 Cloudflare Tunnel（生成 tunnelId、domain、url、tunnelToken）
+      - 设定可选到期时间（expiresAt，可为 null 表示永久）和家庭名称（familyName）
+
+  第 2 步（后端 APK 注册登录并拉起隧道）：
+    机主在家里闲置手机打开「后端 APK」，输入：
+      - 主管理员手机号（phone）
+      - 管理端发放的 32 位主口令码（passcode）
+      - 设置管理员昵称（displayName）与管理员密码（password）
+    后端 APK 调用管理端：POST /api/external/backend/login
+    管理端校验 phone + passcode 通过后，下发 tunnelToken、domain、url、tunnelId。
+    后端 APK 收到后在本地保存绑定信息、自动生成端到端聊天加密密钥（仅本机及已登录家人持有，管理端不托管），立即启动本地 Ktor 服务（127.0.0.1:3000）与内置 libcloudflared.so 隧道，并默认预注册管理员账号。
+
+  第 3 步（前端管理员登录并获取专属域名）：
+    管理员在自己日常手机打开「前端 APK」，输入：
+      - 主管理员手机号（phone）
+      - 主口令码（passcode，32位）
+      - 昵称（首次留空或同后端，已注册可留空）
+      - 管理员登录密码（password）
+    前端 APK 首先调用管理端：POST /api/external/client/login
+    管理端校验主管理员 phone + passcode 通过，返回：
+      role = "admin", domain, url, tunnelId, familyName
+      （※严禁向前端返回 tunnelToken！※）
+    前端 APK 收到域名后立即断开管理端，自动切换到专属域名（如 https://2.v0v0.cc.cd），调用家庭后端：POST /api/v1/auth/passcode-login 完成管理员登录，自动拿到家庭加密密钥进入聊天室。
+
+  第 4 步（前端管理员授权家庭成员，生成独立 32 位口令码）：
+    只有后端验证为管理员（isAdmin = true）的前端才显示「管理员授权中心」入口（普通成员不显示）。
+    管理员填写要邀请的家人手机号（如 13900139000），点击授权：
+      - 家庭后端生成「专属于该成员的 32 位随机口令码」（与主管理员口令码完全隔离）
+      - 家庭后端本地持久化该成员手机号与 32 位口令码
+      - 家庭后端立即携带自己保存的 tunnelToken，调用管理端同步接口：
+        POST /api/external/members/sync
+        将 { adminPhone, tunnelId, action: "upsert", memberPhone, memberPasscode } 存入管理端该管理员名下。
+
+  第 5 步（家庭成员注册登录并加入家庭聊天室）：
+    家庭成员打开前端 APK，输入：
+      - 自己的授权手机号（13900139000）
+      - 管理员发给他的 32 位独立口令码（memberPasscode）
+      - 自己设置的聊天昵称（如：Alex）与个人登录密码
+    前端 APK 调用管理端：POST /api/external/client/login
+    管理端检索到该成员手机号与独立口令码匹配，确定归属该家庭，返回：
+      role = "member", domain, url, tunnelId, familyName（同样严禁返回 token）
+    前端 APK 自动切换到该家庭专属域名，调用家庭后端：POST /api/v1/auth/passcode-login 完成注册与登录，自动同步家庭端到端加密密钥，进入家庭聊天室！
+
+  第 6 步（撤销 / 防泄露隔离）：
+    - 若某成员的 32 位口令码泄露，他人即使得知管理员手机号也无法使用成员口令码冒充管理员，因为管理端与家庭后端都严格校验「管理员用主口令，成员用成员专属口令」。
+    - 管理员可在前端「管理员授权中心」撤销成员授权，后端自动踢出该成员并调用 POST /api/external/members/sync（action = "revoke"）通知管理端删除该成员条目。
+
+
+二、安全设计与校验规则（必须严格遵守）
+--------------------------------------------------------------------------------
+1. 绝对禁止向前端下发隧道 Token：
+   POST /api/external/client/login 的响应 JSON 中绝不能包含 token、tunnelToken、commands 等任何隧道控制凭证。只有后端接口 POST /api/external/backend/login 才能返回 token。
+
+2. 主管理员口令码 vs 家庭成员口令码严格隔离：
+   - 每个家庭的「主口令码」仅归属于 adminPhone 本人，可用于 backend/login 与 client/login（返回 role: "admin"）。
+   - 每个「成员口令码」仅归属于对应的 memberPhone，只能用于 client/login（返回 role: "member"）；若有人用成员的 (memberPhone + memberPasscode) 或 (adminPhone + memberPasscode) 调用 backend/login，管理端必须返回 HTTP 401/403 拒绝！
+   - 若有人用主管理员口令码搭配普通成员手机号调 client/login，必须返回 HTTP 401/403 拒绝！
+
+3. 手机号与口令码规范化：
+   - 手机号统一先去除首尾空格及中间空白、短横线（正则：replace(/[\s-]+/g, "")）。
+   - 32 位口令码建议使用大小写字母 + 数字（[A-Za-z0-9]{32}），使用加密安全随机数生成，校验前先 trim()，对比时精确区分大小写（建议使用常量时间比较）。
+
+4. 数据隔离与权限校验（同步接口）：
+   - POST /api/external/members/sync 必须从请求头读取 Authorization: Bearer <tunnelToken>。
+   - 必须校验该 Bearer tunnelToken 在管理端真实存在，且其绑定的 tunnelId 与 adminPhone 必须与请求体中的 tunnelId、adminPhone 完全一致，否则返回 HTTP 401 或 403，防止家庭 A 越权篡改家庭 B 的成员名单。
+   - 不允许通过 members/sync 接口覆盖、修改或删除管理员本人的手机号（memberPhone === adminPhone 时返回 400）。
+
+5. 错误格式与状态码约定：
+   - 所有非 2xx 响应请返回 JSON：{ "ok": false, "error": "中文或可读错误原因" }
+   - 推荐状态码：
+     200 OK           成功
+     400 Bad Request  缺少参数或格式非法
+     401 Unauthorized 手机号或 32 位口令码错误 / Bearer Token 无效
+     403 Forbidden    账号已被禁用、已过期或无权限操作该隧道
+     404 Not Found    未找到对应授权记录或隧道
+     429 Too Many Req 失败次数过多触发限流
+
+
+三、管理端推荐存储结构（Durable Object / KV 示例）
+--------------------------------------------------------------------------------
+每个主管理员家庭记录（按 adminPhone 或 tunnelId 索引）：
+{
+  "adminPhone": "13800138000",
+  "adminPasscode": "K9xM2pQ7vR4tZ8nL1cW6yB3jF5hD0sA9",  // 32位主口令码
+  "tunnelId": "0eb88a10-3fe5-487f-8862-97bb0060490e",
+  "domain": "2.v0v0.cc.cd",
+  "url": "https://2.v0v0.cc.cd",
+  "token": "eyJhIjoi...",                                // Cloudflare Tunnel Token
+  "familyName": "我的家庭",                              // 可选，默认可填域名或家庭编号
+  "disabled": false,
+  "expiresAt": null,                                     // 毫秒时间戳或 null
+  "members": {
+    "13900139000": {
+      "passcode": "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6",   // 后端生成并同步过来的成员32位口令码
+      "updatedAt": 1765440000000
+    }
+  }
+}
+
+另建议维护一个成员反向查找索引（按 memberPhone 索引，或以 "{memberPhone}" 指向所属 adminPhone / tunnelId）：
+  memberIndex["13900139000"] = {
+    "adminPhone": "13800138000",
+    "tunnelId": "0eb88a10-3fe5-487f-8862-97bb0060490e",
+    "passcode": "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"
+  }
+（若管理端允许同一成员手机号更新口令，upsert 时直接覆盖即可；revoke 时同时删除 members[memberPhone] 和 memberIndex[memberPhone]。）
+
+
+四、4 个 HTTP 接口详细契约
+--------------------------------------------------------------------------------
+
+--------------------------------------------------------------------------------
+接口 1：健康检查（前后端高级设置中用于连通性测试）
+GET /api/health
+--------------------------------------------------------------------------------
+响应 200 OK：
+{
+  "ok": true,
+  "authStoreBound": true
+}
+
+
+--------------------------------------------------------------------------------
+接口 2：后端 APK 登录取隧道 Token（仅允许主管理员手机号 + 32 位主口令码）
+POST /api/external/backend/login
+Content-Type: application/json
+--------------------------------------------------------------------------------
+请求体：
+{
+  "phone": "13800138000",
+  "passcode": "K9xM2pQ7vR4tZ8nL1cW6yB3jF5hD0sA9"
+}
+
+处理逻辑：
+  1. 规范化 phone（去空格与短横线）和 passcode（trim）。
+  2. 仅查找主管理员记录（绝对不要匹配 members 里的家庭成员口令）。
+  3. 校验 phone 存在、adminPasscode 精确匹配、账号未被禁用（disabled !== true）、未过期（expiresAt === null || expiresAt > Date.now()）。
+  4. 校验失败返回 401/403：{ "ok": false, "error": "授权手机号或 32 位口令码错误" }。
+
+成功响应 200 OK：
+{
+  "ok": true,
+  "phone": "13800138000",
+  "domain": "2.v0v0.cc.cd",
+  "url": "https://2.v0v0.cc.cd",
+  "tunnelId": "0eb88a10-3fe5-487f-8862-97bb0060490e",
+  "token": "eyJhIjoi...",
+  "familyName": "我的加密空间",
+  "expiresAt": null
+}
+
+
+--------------------------------------------------------------------------------
+接口 3：前端 APK 登录取家庭专属域名（支持主管理员 + 已同步的家庭成员）
+POST /api/external/client/login
+Content-Type: application/json
+--------------------------------------------------------------------------------
+请求体：
+{
+  "phone": "13900139000",
+  "passcode": "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"
+}
+
+处理逻辑：
+  1. 规范化 phone 与 passcode。
+  2. 优先匹配主管理员：
+     若存在主管理员记录且 adminPhone === phone && adminPasscode === passcode（且未禁用未过期）：
+     返回 role = "admin"。
+  3. 否则查找家庭成员：
+     若成员索引中存在该 phone，且对应家庭未禁用未过期，且成员 passcode === 请求 passcode：
+     返回 role = "member"。
+  4. 其余情况全部返回 401/403：{ "ok": false, "error": "手机号或 32 位口令码无效" }。
+  5. 【关键】响应 JSON 中绝对不能包含 token / tunnelToken！
+
+成功响应 200 OK（管理员示例）：
+{
+  "ok": true,
+  "role": "admin",
+  "phone": "13800138000",
+  "domain": "2.v0v0.cc.cd",
+  "url": "https://2.v0v0.cc.cd",
+  "tunnelId": "0eb88a10-3fe5-487f-8862-97bb0060490e",
+  "familyName": "我的加密空间"
+}
+
+成功响应 200 OK（家庭成员示例）：
+{
+  "ok": true,
+  "role": "member",
+  "phone": "13900139000",
+  "domain": "2.v0v0.cc.cd",
+  "url": "https://2.v0v0.cc.cd",
+  "tunnelId": "0eb88a10-3fe5-487f-8862-97bb0060490e",
+  "familyName": "我的加密空间"
+}
+
+
+--------------------------------------------------------------------------------
+接口 4：家庭成员手机号与 32 位口令码同步（家庭后端 -> 管理端）
+POST /api/external/members/sync
+Authorization: Bearer <后端持有该家庭的 tunnelToken>
+Content-Type: application/json
+--------------------------------------------------------------------------------
+请求体（新增或刷新成员口令）：
+{
+  "adminPhone": "13800138000",
+  "tunnelId": "0eb88a10-3fe5-487f-8862-97bb0060490e",
+  "action": "upsert",
+  "memberPhone": "13900139000",
+  "memberPasscode": "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"
+}
+
+请求体（撤销成员授权）：
+{
+  "adminPhone": "13800138000",
+  "tunnelId": "0eb88a10-3fe5-487f-8862-97bb0060490e",
+  "action": "revoke",
+  "memberPhone": "13900139000",
+  "memberPasscode": ""
+}
+
+处理逻辑：
+  1. 提取 Header `Authorization: Bearer <token>`。若缺失，返回 401。
+  2. 根据 adminPhone / tunnelId 找到主管理员记录，校验记录中的 `record.token === bearerToken`（且未禁用未过期），以及 `record.tunnelId === tunnelId`、`record.adminPhone === normalize(adminPhone)`。任一不匹配返回 401/403。
+  3. 规范化 memberPhone（长度需 >= 5）。若 `memberPhone === record.adminPhone`，返回 400（禁止覆写管理员本人）。
+  4. 若 action === "upsert"：
+     - 校验 memberPasscode.trim() 长度（建议 >= 16，后端固定生成 32 位字母数字）。
+     - 写入 `record.members[memberPhone] = { passcode: memberPasscode, updatedAt: Date.now() }`，并更新成员索引映射至该主管理员家庭。
+  5. 若 action === "revoke"：
+     - 从 `record.members` 和成员索引中删除该 `memberPhone`（即使原本不存在也按幂等成功处理）。
+  6. 其余 action 返回 400。
+
+成功响应 200 OK：
+{
+  "ok": true
+}
+
+
+五、管理端界面 / Bot 后台配套改造建议
+--------------------------------------------------------------------------------
+1. 创建/授权家庭主账号时：
+   - 自动生成一个 32 位字母数字随机口令码（adminPasscode），并在管理后台展示（提供一键复制「手机号 + 32位口令码」给机主使用）。
+   - 同时创建对应 Cloudflare Tunnel 并保存 tunnelId、domain、url、token。
+2. 在管理端后台详情页中：
+   - 可选增加「查看该管理员名下已同步的家庭成员手机号列表（只读或支持禁用/解绑）」；不需要在管理端手动填成员，由前端管理员在 App 内授权生成 32 位口令码并自动通过 /api/external/members/sync 同步过来。
+3. 旧接口兼容提示：
+   - 若原管理端存在旧版 `POST /api/external/login`（仅传 `{ phone }` 即返回 tunnelToken），建议在确认双端 APK 升级完成后下线该旧接口，避免未持 32 位口令码仅凭手机号即可提取 tunnelToken 的安全风险。
+
+
+六、上线自测 curl 命令示例
+--------------------------------------------------------------------------------
+1. 测试健康检查：
+   curl -s https://v0v0.cc.cd/api/health
+
+2. 测试后端获取隧道 Token（主管理员）：
+   curl -s -X POST https://v0v0.cc.cd/api/external/backend/login \
+     -H "Content-Type: application/json" \
+     -d '{"phone":"13800138000","passcode":"你的32位主口令码"}'
+
+3. 测试成员同步（后端调用）：
+   curl -s -X POST https://v0v0.cc.cd/api/external/members/sync \
+     -H "Content-Type: application/json" \
+     -H "Authorization: Bearer 你的tunnelToken" \
+     -d '{"adminPhone":"13800138000","tunnelId":"你的tunnelId","action":"upsert","memberPhone":"13900139000","memberPasscode":"成员32位随机口令码0000000000000000000"}'
+
+4. 测试前端登录（管理员与成员，检查响应绝不含 token 字段）：
+   curl -s -X POST https://v0v0.cc.cd/api/external/client/login \
+     -H "Content-Type: application/json" \
+     -d '{"phone":"13900139000","passcode":"成员32位随机口令码0000000000000000000"}'
+
+5. 负向安全测试（用成员口令调后端登录，必须返回 401/403）：
+   curl -i -X POST https://v0v0.cc.cd/api/external/backend/login \
+     -H "Content-Type: application/json" \
+     -d '{"phone":"13900139000","passcode":"成员32位随机口令码0000000000000000000"}'
+================================================================================
