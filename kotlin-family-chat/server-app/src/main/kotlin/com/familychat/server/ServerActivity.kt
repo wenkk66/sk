@@ -40,6 +40,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FolderOpen
@@ -47,6 +48,7 @@ import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.AlertDialog
@@ -116,6 +118,7 @@ import com.familychat.server.ai.ServerAdminViewModel
 import com.familychat.server.data.AuthorizedPhoneEntity
 import com.familychat.server.data.ExtractedFormEntity
 import com.familychat.server.data.RoomEntity
+import com.familychat.server.data.RoomMessageCount
 import com.familychat.server.data.ServerDatabase
 import com.familychat.server.service.HearthServerService
 import com.familychat.server.service.ServerRuntimeState
@@ -171,6 +174,7 @@ class ServerActivity : ComponentActivity() {
                 val runtime by HearthServerService.runtimeState.collectAsState()
                 val authorizedPhones by db.authorizedPhoneDao().observeAll().collectAsState(initial = emptyList())
                 val rooms by db.roomDao().observeAll().collectAsState(initial = emptyList())
+                val roomMessageCounts by db.messageDao().observeCountsByRoom().collectAsState(initial = emptyList())
                 val forms by db.extractedFormDao().observeAll().collectAsState(initial = emptyList())
 
                 // Automatically start server & background reconnect loop once configured
@@ -212,6 +216,7 @@ class ServerActivity : ComponentActivity() {
                         runtime = runtime,
                         authorizedPhones = authorizedPhones,
                         rooms = rooms,
+                        roomMessageCounts = roomMessageCounts,
                         forms = forms,
                         adminVm = adminVm,
                         consoleDisplayName = consoleAuth.displayName.ifBlank { consoleAuth.username },
@@ -228,6 +233,30 @@ class ServerActivity : ComponentActivity() {
                             startService(
                                 Intent(this, HearthServerService::class.java).apply {
                                     action = HearthServerService.ACTION_RESYNC_PENDING_PHONES
+                                }
+                            )
+                        },
+                        onClearRoomMessages = { roomId ->
+                            startService(
+                                Intent(this, HearthServerService::class.java).apply {
+                                    action = HearthServerService.ACTION_CLEAR_ROOM_MESSAGES
+                                    putExtra(HearthServerService.EXTRA_ROOM_ID, roomId)
+                                }
+                            )
+                        },
+                        onClearAllMessages = {
+                            startService(
+                                Intent(this, HearthServerService::class.java).apply {
+                                    action = HearthServerService.ACTION_CLEAR_ALL_MESSAGES
+                                }
+                            )
+                        },
+                        onSetRoomAutoClean = { roomId, days ->
+                            startService(
+                                Intent(this, HearthServerService::class.java).apply {
+                                    action = HearthServerService.ACTION_SET_ROOM_AUTO_CLEAN
+                                    putExtra(HearthServerService.EXTRA_ROOM_ID, roomId)
+                                    putExtra(HearthServerService.EXTRA_AUTO_CLEAN_DAYS, days)
                                 }
                             )
                         }
@@ -479,12 +508,16 @@ private fun ServerAdminRoot(
     runtime: ServerRuntimeState,
     authorizedPhones: List<AuthorizedPhoneEntity>,
     rooms: List<RoomEntity>,
+    roomMessageCounts: List<RoomMessageCount>,
     forms: List<ExtractedFormEntity>,
     adminVm: ServerAdminViewModel,
     consoleDisplayName: String,
     onLockConsole: () -> Unit,
     onRevokeAuthorizedPhone: (String) -> Unit,
-    onResyncPendingPhones: () -> Unit
+    onResyncPendingPhones: () -> Unit,
+    onClearRoomMessages: (String) -> Unit,
+    onClearAllMessages: () -> Unit,
+    onSetRoomAutoClean: (String, Int) -> Unit
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -557,6 +590,17 @@ private fun ServerAdminRoot(
                                 indicatorColor = ServerSpruceSoft
                             )
                         )
+                        NavigationBarItem(
+                            selected = selectedTab == 2,
+                            onClick = { selectedTab = 2 },
+                            icon = { Icon(Icons.Default.DeleteSweep, contentDescription = null) },
+                            label = { Text("聊天清理") },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = ServerSpruce,
+                                selectedTextColor = ServerSpruce,
+                                indicatorColor = ServerSpruceSoft
+                            )
+                        )
                     }
                 }
             }
@@ -576,6 +620,15 @@ private fun ServerAdminRoot(
                     rooms = rooms,
                     forms = forms,
                     adminVm = adminVm,
+                    onShowMessage = showSnackbar
+                )
+
+                2 -> ChatCleanupTab(
+                    rooms = rooms,
+                    roomMessageCounts = roomMessageCounts,
+                    onClearRoomMessages = onClearRoomMessages,
+                    onClearAllMessages = onClearAllMessages,
+                    onSetRoomAutoClean = onSetRoomAutoClean,
                     onShowMessage = showSnackbar
                 )
             }
@@ -1372,6 +1425,342 @@ private fun OfflineAiTab(
             },
             dismissButton = {
                 TextButton(onClick = { showRoomImportDialog = false }) { Text("取消") }
+            }
+        )
+    }
+}
+
+private fun formatAutoCleanLabel(days: Int): String = when {
+    days <= 0 -> "未开启定时清理"
+    days == 1 -> "定时清理：仅保留近 1 天"
+    else -> "定时清理：仅保留近 $days 天"
+}
+
+@Composable
+private fun ChatCleanupTab(
+    rooms: List<RoomEntity>,
+    roomMessageCounts: List<RoomMessageCount>,
+    onClearRoomMessages: (String) -> Unit,
+    onClearAllMessages: () -> Unit,
+    onSetRoomAutoClean: (String, Int) -> Unit,
+    onShowMessage: (String) -> Unit
+) {
+    val countMap = remember(roomMessageCounts) {
+        roomMessageCounts.associate { it.roomId to it.messageCount }
+    }
+    val totalCount = remember(countMap) { countMap.values.sum() }
+    val scheduledRoomsCount = remember(rooms) { rooms.count { it.autoCleanDays > 0 } }
+
+    var confirmingClearRoom by remember { mutableStateOf<RoomEntity?>(null) }
+    var confirmingClearAll by remember { mutableStateOf(false) }
+    var schedulingRoom by remember { mutableStateOf<RoomEntity?>(null) }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(20.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        item {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = ServerObsidian,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "频道聊天记录清理",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White
+                    )
+                    Text(
+                        text = "当前共存储 $totalCount 条加密记录 · $scheduledRoomsCount 个频道已开启定时清理",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = Color(0xFF5EEAD4)
+                    )
+                    Text(
+                        text = "可按频道立即清理历史消息，或设置仅保留近 1/3/7/30 天记录，过期自动清除并同步客户端。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFFE2E8F0)
+                    )
+                    if (totalCount > 0) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        OutlinedButton(
+                            onClick = { confirmingClearAll = true },
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, Color(0xFFFCA5A5))
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.DeleteSweep,
+                                contentDescription = null,
+                                tint = Color(0xFFFCA5A5),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "一键清空全部频道记录",
+                                color = Color(0xFFFCA5A5),
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            ServerSheet {
+                Text(
+                    text = "各频道记录与定时策略（${rooms.size}）",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = ServerInk
+                )
+
+                if (rooms.isEmpty()) {
+                    Text(
+                        text = "暂无频道数据，服务启动后将自动初始化五个固定频道。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ServerMuted
+                    )
+                } else {
+                    HorizontalDivider(color = ServerBorder)
+                    Column {
+                        rooms.forEachIndexed { idx, room ->
+                            val msgCount = countMap[room.id] ?: 0
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Text(
+                                                text = room.name,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = ServerInk
+                                            )
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = if (msgCount > 0) ServerSpruceSoft else ServerInset
+                                            ) {
+                                                Text(
+                                                    text = if (msgCount > 0) "$msgCount 条记录" else "暂无记录",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (msgCount > 0) ServerSpruce else ServerMuted,
+                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                        }
+                                        if (room.description.isNotBlank()) {
+                                            Text(
+                                                text = room.description,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = ServerMuted,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Text(
+                                            text = formatAutoCleanLabel(room.autoCleanDays),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Medium,
+                                            color = if (room.autoCleanDays > 0) ServerSpruce else ServerMuted
+                                        )
+                                    }
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { schedulingRoom = room },
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(42.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Schedule,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("定时清理", fontWeight = FontWeight.Medium)
+                                    }
+
+                                    FilledTonalButton(
+                                        onClick = { confirmingClearRoom = room },
+                                        enabled = msgCount > 0,
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(42.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Delete,
+                                            contentDescription = null,
+                                            tint = if (msgCount > 0) MaterialTheme.colorScheme.error else ServerMuted,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "立即清理",
+                                            color = if (msgCount > 0) MaterialTheme.colorScheme.error else ServerMuted,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                            }
+                            if (idx < rooms.lastIndex) {
+                                HorizontalDivider(color = ServerBorder)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    confirmingClearRoom?.let { targetRoom ->
+        val count = countMap[targetRoom.id] ?: 0
+        AlertDialog(
+            onDismissRequest = { confirmingClearRoom = null },
+            title = { Text("清理「${targetRoom.name}」聊天记录？", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    text = "将永久删除该频道本地存储的全部 $count 条聊天记录，并同步通知在线客户端刷新。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ServerMuted
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onClearRoomMessages(targetRoom.id)
+                        onShowMessage("已清理「${targetRoom.name}」的全部聊天记录")
+                        confirmingClearRoom = null
+                    }
+                ) {
+                    Text("确认清理", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmingClearRoom = null }) { Text("取消") }
+            }
+        )
+    }
+
+    if (confirmingClearAll) {
+        AlertDialog(
+            onDismissRequest = { confirmingClearAll = false },
+            title = { Text("清空全部频道聊天记录？", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    text = "将永久删除所有频道的 $totalCount 条聊天记录（成员账号、授权口令及频道配置保留）。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ServerMuted
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onClearAllMessages()
+                        onShowMessage("已清空全部频道的聊天记录")
+                        confirmingClearAll = false
+                    }
+                ) {
+                    Text("全部清空", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmingClearAll = false }) { Text("取消") }
+            }
+        )
+    }
+
+    schedulingRoom?.let { targetRoom ->
+        val options = listOf(
+            0 to "不自动清理（手动管理）",
+            1 to "每 1 天（仅保留近 24 小时记录）",
+            3 to "每 3 天（仅保留近 3 天记录）",
+            7 to "每 7 天（仅保留近 7 天记录）",
+            30 to "每 30 天（仅保留近 30 天记录）"
+        )
+        AlertDialog(
+            onDismissRequest = { schedulingRoom = null },
+            title = { Text("「${targetRoom.name}」定时清理设置", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "开启后服务端将在后台定期自动清理超出保留天数的历史记录。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ServerMuted
+                    )
+                    options.forEach { (days, label) ->
+                        val selected = targetRoom.autoCleanDays == days
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (selected) ServerSpruceSoft else ServerInset,
+                            border = BorderStroke(1.dp, if (selected) ServerSpruce else ServerBorder),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    onSetRoomAutoClean(targetRoom.id, days)
+                                    val hint = if (days == 0) {
+                                        "已关闭「${targetRoom.name}」定时清理"
+                                    } else {
+                                        "已设置「${targetRoom.name}」保留近 $days 天记录"
+                                    }
+                                    onShowMessage(hint)
+                                    schedulingRoom = null
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selected) ServerSpruce else ServerInk
+                                )
+                                if (selected) {
+                                    Icon(
+                                        imageVector = Icons.Default.Check,
+                                        contentDescription = "已选中",
+                                        tint = ServerSpruce,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { schedulingRoom = null }) { Text("关闭") }
             }
         )
     }

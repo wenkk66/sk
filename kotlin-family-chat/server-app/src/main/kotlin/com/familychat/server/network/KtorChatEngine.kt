@@ -957,6 +957,57 @@ class KtorChatEngine(
         broadcastPresence()
     }
 
+    suspend fun clearRoomMessages(roomId: String): Int {
+        val room = db.roomDao().findById(roomId) ?: return 0
+        val deleted = db.messageDao().deleteByRoom(roomId)
+        broadcastMessageToRoom(room, WsServerFrame.RoomCleared(roomId = roomId, cutoffTimestamp = 0L))
+        broadcastRoomUpdate(
+            room = room,
+            visibleFrame = WsServerFrame.RoomUpdated(room.toDto(lastMessage = null)),
+            notifyInaccessibleRemoved = false
+        )
+        return deleted
+    }
+
+    suspend fun clearAllRoomMessages(): Int {
+        val rooms = db.roomDao().getAll()
+        val deleted = db.messageDao().deleteAll()
+        rooms.forEach { room ->
+            broadcastMessageToRoom(room, WsServerFrame.RoomCleared(roomId = room.id, cutoffTimestamp = 0L))
+            broadcastRoomUpdate(
+                room = room,
+                visibleFrame = WsServerFrame.RoomUpdated(room.toDto(lastMessage = null)),
+                notifyInaccessibleRemoved = false
+            )
+        }
+        return deleted
+    }
+
+    suspend fun runScheduledAutoClean(): Int {
+        val now = System.currentTimeMillis()
+        var totalDeleted = 0
+        db.roomDao().getAll().forEach { room ->
+            if (room.autoCleanDays > 0) {
+                val cutoff = now - room.autoCleanDays.toLong() * 24L * 60L * 60L * 1000L
+                val deleted = db.messageDao().deleteOlderThanByRoom(room.id, cutoff)
+                if (deleted > 0) {
+                    totalDeleted += deleted
+                    broadcastMessageToRoom(
+                        room,
+                        WsServerFrame.RoomCleared(roomId = room.id, cutoffTimestamp = cutoff)
+                    )
+                    val lastMsg = db.messageDao().getLastByRoom(room.id)
+                    broadcastRoomUpdate(
+                        room = room,
+                        visibleFrame = WsServerFrame.RoomUpdated(room.toDto(lastMessage = lastMsg)),
+                        notifyInaccessibleRemoved = false
+                    )
+                }
+            }
+        }
+        return totalDeleted
+    }
+
     suspend fun kickAll() {
         val allIds = connections.keys.toList()
         allIds.forEach { memberId ->

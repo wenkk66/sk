@@ -54,6 +54,7 @@ export interface ChatRoom {
   visibleMemberIds?: string[];
   channelKey?: string;
   aiEnabled?: boolean;
+  autoCleanDays?: number;
 }
 
 export interface ChatMessage {

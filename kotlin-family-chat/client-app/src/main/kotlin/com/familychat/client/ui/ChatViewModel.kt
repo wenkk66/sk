@@ -796,6 +796,20 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                                 fallbackRoom?.let { selectRoom(it) }
                             }
 
+                            is WsServerFrame.RoomCleared -> {
+                                _uiState.update { current ->
+                                    if (current.activeRoom?.id != frame.roomId) {
+                                        current
+                                    } else if (frame.cutoffTimestamp <= 0L) {
+                                        current.copy(messages = emptyList())
+                                    } else {
+                                        current.copy(
+                                            messages = current.messages.filter { it.createdAt >= frame.cutoffTimestamp }
+                                        )
+                                    }
+                                }
+                            }
+
                             is WsServerFrame.Presence -> {
                                 var shouldRefreshAdmin = false
                                 _uiState.update { current ->

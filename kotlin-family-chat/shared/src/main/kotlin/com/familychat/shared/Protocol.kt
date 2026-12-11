@@ -296,6 +296,10 @@ sealed interface WsServerFrame {
     data class RoomRemoved(val roomId: String) : WsServerFrame
 
     @Serializable
+    @SerialName("room_cleared")
+    data class RoomCleared(val roomId: String, val cutoffTimestamp: Long = 0L) : WsServerFrame
+
+    @Serializable
     @SerialName("presence")
     data class Presence(val onlineMembers: List<MemberDto>) : WsServerFrame
 

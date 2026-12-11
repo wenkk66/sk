@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import {
   ArrowLeftRight,
   Check,
+  Clock,
   Cloud,
   Copy,
   Download,
@@ -16,8 +17,9 @@ import {
   RefreshCw,
   Sparkles,
   Trash2,
+  X,
 } from 'lucide-react';
-import type { ChatMessage, ServerState } from './FrontendChatView';
+import type { ChatMessage, ChatRoom, ServerState } from './FrontendChatView';
 
 export interface ConsoleAdminState {
   configured: boolean;
@@ -27,8 +29,21 @@ export interface ConsoleAdminState {
   error: string | null;
 }
 
-type BackendTab = 'phones' | 'ai';
+type BackendTab = 'phones' | 'ai' | 'cleanup';
 type FormType = 'BILL' | 'TODO' | 'CHAT_SUMMARY';
+
+const AUTO_CLEAN_OPTIONS: Array<{ days: number; label: string; desc: string }> = [
+  { days: 0, label: '关闭定时清理', desc: '保留全部聊天记录，仅手动按需清理' },
+  { days: 1, label: '每 1 天自动清理', desc: '仅保留最近 24 小时内的消息记录' },
+  { days: 3, label: '每 3 天自动清理', desc: '自动清除 3 天前的历史消息' },
+  { days: 7, label: '每 7 天自动清理', desc: '自动清除 7 天前的历史消息' },
+  { days: 30, label: '每 30 天自动清理', desc: '自动清除 30 天前的历史消息' },
+];
+
+function formatAutoCleanLabel(days?: number): string {
+  if (!days || days <= 0) return '定时清理：未开启';
+  return `定时清理：每 ${days} 天自动清除`;
+}
 
 interface OfflineModelSpec {
   id: string;
@@ -132,6 +147,7 @@ function extractCsvRows(rawText: string, formType: FormType): string {
 
 interface BackendServerViewProps {
   server: ServerState;
+  rooms: ChatRoom[];
   messages: ChatMessage[];
   consoleAdmin: ConsoleAdminState;
   onActivateFromManager: (params: {
@@ -147,11 +163,15 @@ interface BackendServerViewProps {
   onLockConsole: () => void;
   onRevokeAuthorizedPhone: (phone: string) => void;
   onResyncPendingPhones: () => void;
+  onClearRoomMessages: (roomId: string) => void;
+  onClearAllMessages: () => void;
+  onSetRoomAutoClean: (roomId: string, days: number) => void;
   onCopyToClipboard: (text: string) => void;
 }
 
 export default function BackendServerView({
   server,
+  rooms,
   messages,
   consoleAdmin,
   onActivateFromManager,
@@ -159,9 +179,16 @@ export default function BackendServerView({
   onLockConsole,
   onRevokeAuthorizedPhone,
   onResyncPendingPhones,
+  onClearRoomMessages,
+  onClearAllMessages,
+  onSetRoomAutoClean,
   onCopyToClipboard,
 }: BackendServerViewProps) {
   const [selectedTab, setSelectedTab] = useState<BackendTab>('phones');
+  const [confirmClearRoom, setConfirmClearRoom] = useState<ChatRoom | null>(null);
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [schedulingRoom, setSchedulingRoom] = useState<ChatRoom | null>(null);
+  const [cleanupNotice, setCleanupNotice] = useState<string | null>(null);
 
   // Auth screen state
   const [phone, setPhone] = useState(consoleAdmin.username || server.authorizedAdminAccount || '');
@@ -565,7 +592,7 @@ export default function BackendServerView({
               </div>
             )}
           </div>
-        ) : (
+        ) : selectedTab === 'ai' ? (
           /* Tab 2: Direct Offline AI Center (NO secondary verification!) */
           <>
             {/* RAM & Engine Hero */}
@@ -953,12 +980,273 @@ export default function BackendServerView({
               </div>
             ))}
           </>
+        ) : (
+          /* Tab 3: Chat Record Cleanup (Per-Channel Manual + Scheduled Auto-Clean) */
+          (() => {
+            const roomCounts = new Map<string, number>();
+            messages.forEach((m) => {
+              roomCounts.set(m.roomId, (roomCounts.get(m.roomId) ?? 0) + 1);
+            });
+            const totalCount = messages.length;
+            const scheduledRoomsCount = rooms.filter((r) => (r.autoCleanDays ?? 0) > 0).length;
+
+            return (
+              <>
+                <div className="bg-[#0F172A] rounded-[20px] p-5 text-white space-y-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <div className="text-base font-bold">聊天记录清理与定时策略</div>
+                      <div className="text-xs text-[#5EEAD4] font-mono mt-1">
+                        共 {totalCount} 条本地记录 · 已开启定时清理 {scheduledRoomsCount} 个频道
+                      </div>
+                    </div>
+                    {totalCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmClearAll(true)}
+                        className="px-3 py-2 rounded-xl bg-[#B91C1C] hover:bg-[#991B1B] text-white text-xs font-semibold shrink-0 inline-flex items-center gap-1.5"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        一键清空全部频道记录
+                      </button>
+                    )}
+                  </div>
+                  <div className="text-xs text-[#E2E8F0]">
+                    按频道手动清理历史消息，或为特定频道设置过期自动清理周期；清理后会同步通知在线客户端。
+                  </div>
+                </div>
+
+                {cleanupNotice && (
+                  <div className="rounded-xl bg-[#E3F3F0] border border-[#0F6E63]/30 px-4 py-2.5 text-xs font-medium text-[#0F6E63] flex items-center justify-between gap-2">
+                    <span>{cleanupNotice}</span>
+                    <button
+                      type="button"
+                      onClick={() => setCleanupNotice(null)}
+                      className="text-[#0F6E63]/70 hover:text-[#0F6E63]"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                <div className="bg-white rounded-[20px] border border-[#E0E5E2] p-5 space-y-4">
+                  <div>
+                    <h2 className="text-base font-bold text-[#111827]">
+                      各频道记录管理（{rooms.length}）
+                    </h2>
+                    <p className="text-xs text-[#5D6661] mt-0.5">
+                      支持单独清空指定频道，或按 1 天 / 3 天 / 7 天 / 30 天自动定期清理
+                    </p>
+                  </div>
+
+                  {rooms.length === 0 ? (
+                    <div className="text-xs text-[#5D6661]">暂无频道</div>
+                  ) : (
+                    <div className="border-t border-[#E0E5E2] divide-y divide-[#E0E5E2]">
+                      {rooms.map((room) => {
+                        const count = roomCounts.get(room.id) ?? 0;
+                        const days = room.autoCleanDays ?? 0;
+                        return (
+                          <div key={room.id} className="py-4 space-y-2.5">
+                            <div className="flex items-start justify-between gap-3">
+                              <div className="min-w-0 space-y-1">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="text-sm font-bold text-[#111827]">
+                                    {room.name}
+                                  </span>
+                                  <span className="text-[11px] font-mono px-2 py-0.5 rounded-md bg-[#EDF1EF] text-[#111827]">
+                                    {count} 条记录
+                                  </span>
+                                  {room.aiEnabled && (
+                                    <span className="text-[11px] font-medium px-2 py-0.5 rounded-md bg-[#E3F3F0] text-[#0F6E63]">
+                                      AI 频道
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-xs text-[#5D6661]">{room.description}</div>
+                                <div
+                                  className={`text-xs font-medium inline-flex items-center gap-1 ${
+                                    days > 0 ? 'text-[#0F6E63]' : 'text-[#5D6661]'
+                                  }`}
+                                >
+                                  <Clock className="w-3.5 h-3.5" />
+                                  {formatAutoCleanLabel(days)}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-2 pt-0.5">
+                              <button
+                                type="button"
+                                onClick={() => setSchedulingRoom(room)}
+                                className={`px-3 py-1.5 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
+                                  days > 0
+                                    ? 'border-[#0F6E63] bg-[#E3F3F0] text-[#0F6E63]'
+                                    : 'border-[#E0E5E2] bg-[#FAFBFA] text-[#111827] hover:border-[#0F6E63]/50'
+                                }`}
+                              >
+                                <Clock className="w-3.5 h-3.5" />
+                                {days > 0 ? `定时：每 ${days} 天` : '定时清理'}
+                              </button>
+
+                              <button
+                                type="button"
+                                disabled={count === 0}
+                                onClick={() => setConfirmClearRoom(room)}
+                                className="px-3 py-1.5 rounded-xl border border-[#FEE2E2] bg-[#FEF2F2] hover:bg-[#FEE2E2] disabled:opacity-40 disabled:hover:bg-[#FEF2F2] text-xs font-semibold text-[#B91C1C] inline-flex items-center gap-1.5"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                立即清理
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </>
+            );
+          })()
         )}
       </div>
 
-      {/* Bottom 2-Tab Navigation */}
+      {/* Confirm Clear Single Room Modal */}
+      {confirmClearRoom && (
+        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
+          <div className="bg-white rounded-[20px] border border-[#E0E5E2] w-full max-w-sm p-5 space-y-4">
+            <div className="space-y-1">
+              <h3 className="text-base font-bold text-[#111827]">
+                清理「{confirmClearRoom.name}」频道记录
+              </h3>
+              <p className="text-xs text-[#5D6661] leading-relaxed">
+                确定清空「{confirmClearRoom.name}」频道下的全部聊天记录吗？此操作无法撤销，已登录成员端将同步清空该频道历史消息。
+              </p>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmClearRoom(null)}
+                className="px-4 py-2 rounded-xl border border-[#E0E5E2] text-xs font-semibold text-[#5D6661]"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onClearRoomMessages(confirmClearRoom.id);
+                  setCleanupNotice(`已清空「${confirmClearRoom.name}」频道聊天记录`);
+                  setConfirmClearRoom(null);
+                }}
+                className="px-4 py-2 rounded-xl bg-[#B91C1C] text-white text-xs font-semibold"
+              >
+                确认清理
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm Clear All Rooms Modal */}
+      {confirmClearAll && (
+        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
+          <div className="bg-white rounded-[20px] border border-[#E0E5E2] w-full max-w-sm p-5 space-y-4">
+            <div className="space-y-1">
+              <h3 className="text-base font-bold text-[#111827]">清空全部频道聊天记录</h3>
+              <p className="text-xs text-[#5D6661] leading-relaxed">
+                将删除所有频道内的聊天记录与图片缓存（频道设置与成员授权保留不受影响），确定继续吗？
+              </p>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmClearAll(false)}
+                className="px-4 py-2 rounded-xl border border-[#E0E5E2] text-xs font-semibold text-[#5D6661]"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onClearAllMessages();
+                  setCleanupNotice('已清空全部频道的聊天记录');
+                  setConfirmClearAll(false);
+                }}
+                className="px-4 py-2 rounded-xl bg-[#B91C1C] text-white text-xs font-semibold"
+              >
+                全部清空
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Schedule Auto-Clean Modal */}
+      {schedulingRoom && (
+        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
+          <div className="bg-white rounded-[20px] border border-[#E0E5E2] w-full max-w-sm p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-base font-bold text-[#111827]">
+                  设置「{schedulingRoom.name}」定时清理
+                </h3>
+                <p className="text-xs text-[#5D6661] mt-0.5">
+                  后台每 15 分钟巡检一次，自动删除超出保留天数的历史记录
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSchedulingRoom(null)}
+                className="p-1.5 rounded-lg text-[#5D6661] hover:bg-[#EDF1EF]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              {AUTO_CLEAN_OPTIONS.map((opt) => {
+                const selected = (schedulingRoom.autoCleanDays ?? 0) === opt.days;
+                return (
+                  <button
+                    key={opt.days}
+                    type="button"
+                    onClick={() => {
+                      onSetRoomAutoClean(schedulingRoom.id, opt.days);
+                      setCleanupNotice(
+                        opt.days > 0
+                          ? `已为「${schedulingRoom.name}」设置每 ${opt.days} 天自动清理`
+                          : `已关闭「${schedulingRoom.name}」定时清理`
+                      );
+                      setSchedulingRoom(null);
+                    }}
+                    className={`w-full text-left rounded-[14px] border px-3.5 py-2.5 flex items-center justify-between gap-3 transition-colors ${
+                      selected
+                        ? 'bg-[#E3F3F0] border-[#0F6E63]'
+                        : 'bg-[#FAFBFA] border-[#E0E5E2] hover:border-[#0F6E63]/50'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div
+                        className={`text-sm font-semibold ${
+                          selected ? 'text-[#0F6E63]' : 'text-[#111827]'
+                        }`}
+                      >
+                        {opt.label}
+                      </div>
+                      <div className="text-xs text-[#5D6661]">{opt.desc}</div>
+                    </div>
+                    {selected && <Check className="w-4 h-4 text-[#0F6E63] shrink-0" />}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Bottom 3-Tab Navigation */}
       <div className="bg-white border-t border-[#E0E5E2] sticky bottom-0">
-        <div className="max-w-3xl mx-auto grid grid-cols-2 h-16">
+        <div className="max-w-3xl mx-auto grid grid-cols-3 h-16">
           <button
             type="button"
             onClick={() => setSelectedTab('phones')}
@@ -989,6 +1277,22 @@ export default function BackendServerView({
             </span>
             <span className={selectedTab === 'ai' ? 'text-[#0F6E63]' : 'text-[#5D6661]'}>
               离线 AI 整理
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSelectedTab('cleanup')}
+            className="flex flex-col items-center justify-center gap-1 text-xs font-semibold"
+          >
+            <span
+              className={`px-4 py-1 rounded-full ${
+                selectedTab === 'cleanup' ? 'bg-[#E3F3F0] text-[#0F6E63]' : 'text-[#5D6661]'
+              }`}
+            >
+              <Trash2 className="w-4 h-4" />
+            </span>
+            <span className={selectedTab === 'cleanup' ? 'text-[#0F6E63]' : 'text-[#5D6661]'}>
+              聊天清理
             </span>
           </button>
         </div>

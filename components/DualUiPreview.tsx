@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Code2, Server, Smartphone } from 'lucide-react';
 import FrontendChatView, {
   type AuthorizedPhoneEntry,
@@ -70,6 +70,7 @@ function createFixedRooms(baseTs: number): ChatRoom[] {
       visibleMemberIds: [],
       channelKey: 'family',
       aiEnabled: false,
+      autoCleanDays: 0,
     },
     {
       id: 'channel-homework',
@@ -81,6 +82,7 @@ function createFixedRooms(baseTs: number): ChatRoom[] {
       visibleMemberIds: [],
       channelKey: 'homework',
       aiEnabled: true,
+      autoCleanDays: 0,
     },
     {
       id: 'channel-table',
@@ -92,6 +94,7 @@ function createFixedRooms(baseTs: number): ChatRoom[] {
       visibleMemberIds: [],
       channelKey: 'table',
       aiEnabled: true,
+      autoCleanDays: 0,
     },
     {
       id: 'channel-tasks',
@@ -103,6 +106,7 @@ function createFixedRooms(baseTs: number): ChatRoom[] {
       visibleMemberIds: [],
       channelKey: 'tasks',
       aiEnabled: false,
+      autoCleanDays: 0,
     },
     {
       id: 'channel-private',
@@ -114,6 +118,7 @@ function createFixedRooms(baseTs: number): ChatRoom[] {
       visibleMemberIds: [],
       channelKey: 'private',
       aiEnabled: false,
+      autoCleanDays: 0,
     },
   ];
 }
@@ -361,6 +366,30 @@ export default function DualUiPreview() {
   ) => {
     setFamilies((prev) => prev.map((fam) => (fam.key === familyKey ? updater(fam) : fam)));
   };
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const now = Date.now();
+      setFamilies((prev) =>
+        prev.map((fam) => {
+          const cutoffs = new Map<string, number>();
+          fam.rooms.forEach((r) => {
+            if ((r.autoCleanDays ?? 0) > 0) {
+              cutoffs.set(r.id, now - (r.autoCleanDays ?? 0) * 86_400_000);
+            }
+          });
+          if (cutoffs.size === 0) return fam;
+          const nextMessages = fam.messages.filter((m) => {
+            const cutoff = cutoffs.get(m.roomId);
+            return cutoff === undefined || m.createdAt >= cutoff;
+          });
+          if (nextMessages.length === fam.messages.length) return fam;
+          return { ...fam, messages: nextMessages };
+        })
+      );
+    }, 60_000);
+    return () => clearInterval(timer);
+  }, []);
 
   const presets: PasscodePreset[] = [
     {
@@ -823,6 +852,7 @@ export default function DualUiPreview() {
           <BackendServerView
             key={activeBackendFamily.key}
             server={activeBackendFamily.server}
+            rooms={activeBackendFamily.rooms}
             messages={activeBackendFamily.messages}
             consoleAdmin={activeConsoleAdmin}
             onActivateFromManager={(params) => {
@@ -975,6 +1005,32 @@ export default function DualUiPreview() {
                 },
               }))
             }
+            onClearRoomMessages={(roomId) =>
+              updateFamily(activeBackendFamily.key, (fam) => ({
+                ...fam,
+                messages: fam.messages.filter((m) => m.roomId !== roomId),
+              }))
+            }
+            onClearAllMessages={() =>
+              updateFamily(activeBackendFamily.key, (fam) => ({
+                ...fam,
+                messages: [],
+              }))
+            }
+            onSetRoomAutoClean={(roomId, days) => {
+              const safeDays = Math.max(0, days);
+              const cutoff = safeDays > 0 ? Date.now() - safeDays * 86_400_000 : 0;
+              updateFamily(activeBackendFamily.key, (fam) => ({
+                ...fam,
+                rooms: fam.rooms.map((r) =>
+                  r.id === roomId ? { ...r, autoCleanDays: safeDays } : r
+                ),
+                messages:
+                  safeDays > 0
+                    ? fam.messages.filter((m) => m.roomId !== roomId || m.createdAt >= cutoff)
+                    : fam.messages,
+              }));
+            }}
             onCopyToClipboard={setCopiedText}
           />
         )}

@@ -50,7 +50,13 @@ data class RoomEntity(
     val visibleToAll: Boolean = true,
     val visibleMemberIdsCsv: String = "",
     val channelKey: String = "",
-    val aiEnabled: Boolean = false
+    val aiEnabled: Boolean = false,
+    val autoCleanDays: Int = 0
+)
+
+data class RoomMessageCount(
+    val roomId: String,
+    val messageCount: Int
 )
 
 @Entity(tableName = "messages")
@@ -178,6 +184,9 @@ interface RoomDao {
     @Query("UPDATE rooms SET visibleToAll = :visibleToAll, visibleMemberIdsCsv = :visibleMemberIdsCsv, aiEnabled = :aiEnabled WHERE id = :roomId")
     suspend fun updateConfig(roomId: String, visibleToAll: Boolean, visibleMemberIdsCsv: String, aiEnabled: Boolean)
 
+    @Query("UPDATE rooms SET autoCleanDays = :autoCleanDays WHERE id = :roomId")
+    suspend fun updateAutoCleanDays(roomId: String, autoCleanDays: Int)
+
     @Query("DELETE FROM rooms WHERE id = :roomId")
     suspend fun deleteById(roomId: String)
 
@@ -207,6 +216,15 @@ interface MessageDao {
 
     @Query("SELECT COUNT(*) FROM messages")
     fun observeTotalCount(): Flow<Int>
+
+    @Query("SELECT roomId, COUNT(*) AS messageCount FROM messages GROUP BY roomId")
+    fun observeCountsByRoom(): Flow<List<RoomMessageCount>>
+
+    @Query("DELETE FROM messages WHERE roomId = :roomId")
+    suspend fun deleteByRoom(roomId: String): Int
+
+    @Query("DELETE FROM messages WHERE roomId = :roomId AND createdAt < :cutoffTimestamp")
+    suspend fun deleteOlderThanByRoom(roomId: String, cutoffTimestamp: Long): Int
 
     @Query("DELETE FROM messages")
     suspend fun deleteAll()
@@ -248,7 +266,7 @@ interface ExtractedFormDao {
         ServerConfigEntity::class,
         ExtractedFormEntity::class
     ],
-    version = 8,
+    version = 9,
     exportSchema = false
 )
 abstract class ServerDatabase : RoomDatabase() {
@@ -335,6 +353,12 @@ abstract class ServerDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE rooms ADD COLUMN autoCleanDays INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun getInstance(context: Context): ServerDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -349,7 +373,8 @@ abstract class ServerDatabase : RoomDatabase() {
                         MIGRATION_4_5,
                         MIGRATION_5_6,
                         MIGRATION_6_7,
-                        MIGRATION_7_8
+                        MIGRATION_7_8,
+                        MIGRATION_8_9
                     )
                     .build()
                     .also { INSTANCE = it }

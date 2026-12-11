@@ -26,11 +26,14 @@ import com.familychat.shared.HearthProtocol
 import com.familychat.shared.MemberSyncRequest
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -59,6 +62,7 @@ class HearthServerService : Service() {
     private lateinit var chatEngine: KtorChatEngine
     private lateinit var tunnelManager: CloudflareTunnelManager
     private val provisionMutex = Mutex()
+    private var autoCleanJob: Job? = null
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -332,6 +336,34 @@ class HearthServerService : Service() {
                 }
             }
 
+            ACTION_CLEAR_ROOM_MESSAGES -> {
+                val roomId = intent.getStringExtra(EXTRA_ROOM_ID) ?: ""
+                if (roomId.isNotBlank()) {
+                    serviceScope.launch {
+                        chatEngine.clearRoomMessages(roomId)
+                    }
+                }
+            }
+
+            ACTION_CLEAR_ALL_MESSAGES -> {
+                serviceScope.launch {
+                    chatEngine.clearAllRoomMessages()
+                }
+            }
+
+            ACTION_SET_ROOM_AUTO_CLEAN -> {
+                val roomId = intent.getStringExtra(EXTRA_ROOM_ID) ?: ""
+                val days = intent.getIntExtra(EXTRA_AUTO_CLEAN_DAYS, 0).coerceAtLeast(0)
+                if (roomId.isNotBlank()) {
+                    serviceScope.launch {
+                        db.roomDao().updateAutoCleanDays(roomId, days)
+                        if (days > 0) {
+                            chatEngine.runScheduledAutoClean()
+                        }
+                    }
+                }
+            }
+
             ACTION_STOP -> {
                 stopServer()
                 stopSelf()
@@ -389,6 +421,7 @@ class HearthServerService : Service() {
             }
             configDao.setValue(ServerConfigEntity(KEY_SAVED_PORT, port.toString()))
             chatEngine.start(port)
+            startAutoCleanScheduler()
             val savedDomain = configDao.getValue(KtorChatEngine.KEY_TUNNEL_DOMAIN) ?: ""
             val savedToken = configDao.getValue(KtorChatEngine.KEY_TUNNEL_TOKEN) ?: ""
             val savedFamilyId = configDao.getValue(KtorChatEngine.KEY_FAMILY_ID) ?: ""
@@ -607,7 +640,19 @@ class HearthServerService : Service() {
         }
     }
 
+    private fun startAutoCleanScheduler() {
+        autoCleanJob?.cancel()
+        autoCleanJob = serviceScope.launch {
+            while (isActive) {
+                runCatching { chatEngine.runScheduledAutoClean() }
+                delay(15 * 60 * 1000L)
+            }
+        }
+    }
+
     private fun stopServer() {
+        autoCleanJob?.cancel()
+        autoCleanJob = null
         tunnelManager.stop()
         chatEngine.stop()
         releaseLocks()
@@ -695,6 +740,9 @@ class HearthServerService : Service() {
         const val ACTION_STOP_TUNNEL = "com.familychat.server.STOP_TUNNEL"
         const val ACTION_REVOKE_PHONE = "com.familychat.server.REVOKE_PHONE"
         const val ACTION_RESYNC_PENDING_PHONES = "com.familychat.server.RESYNC_PENDING_PHONES"
+        const val ACTION_CLEAR_ROOM_MESSAGES = "com.familychat.server.CLEAR_ROOM_MESSAGES"
+        const val ACTION_CLEAR_ALL_MESSAGES = "com.familychat.server.CLEAR_ALL_MESSAGES"
+        const val ACTION_SET_ROOM_AUTO_CLEAN = "com.familychat.server.SET_ROOM_AUTO_CLEAN"
 
         const val EXTRA_PORT = "extra_port"
         const val EXTRA_FAMILY_NAME = "extra_family_name"
@@ -709,6 +757,8 @@ class HearthServerService : Service() {
         const val EXTRA_FAMILY_ID = "extra_family_id"
         const val EXTRA_TUNNEL_TOKEN = "extra_tunnel_token"
         const val EXTRA_TUNNEL_DOMAIN = "extra_tunnel_domain"
+        const val EXTRA_ROOM_ID = "extra_room_id"
+        const val EXTRA_AUTO_CLEAN_DAYS = "extra_auto_clean_days"
 
         private val _runtimeState = MutableStateFlow(ServerRuntimeState())
         val runtimeState: StateFlow<ServerRuntimeState> = _runtimeState.asStateFlow()
